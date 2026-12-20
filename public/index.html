@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Secure exam</title>
+<meta name="theme-color" content="#ff4a1c">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header><div class="wrap">
+  <b class="brand">Secure exam</b>
+  <span id="who"></span>
+  <span id="timer"></span>
+</div></header>
+
+<div id="devBanner" class="banner" hidden>Test mode (ClearKey): questions are encrypted, but screenshots are <b>not</b> blocked. Connect a DRM provider to enable hardware protection.</div>
+
+<main class="wrap">
+  <section id="intro">
+    <h1>Ready to start?</h1>
+    <p>Questions are shown as protected video. Screenshots, screen recordings and Circle to Search show a black box on supported phones and PCs.</p>
+    <form id="startForm">
+      <label for="name">Your name</label>
+      <input id="name" name="name" autocomplete="name" required>
+      <button id="startBtn" class="pri" type="submit">Start exam</button>
+    </form>
+  </section>
+
+  <section id="loading" hidden>
+    <div class="spinner" aria-hidden="true"></div>
+    <p id="status" role="status">Preparing secure exam…</p>
+  </section>
+
+  <section id="exam" hidden>
+    <div class="bar"><span id="qn"></span><span>Protected by <b id="drmName"></b></span></div>
+    <div class="stage" id="stage">
+      <video id="qv" muted playsinline disablepictureinpicture disableremoteplayback controlslist="nodownload noplaybackrate noremoteplayback nofullscreen" aria-label="Question, shown as protected video"></video>
+      <button id="cover" class="cover">Paused while the exam was out of focus. Tap to continue.</button>
+    </div>
+    <div class="opts" id="opts" role="group" aria-label="Choose an answer"></div>
+    <div class="nav"><button id="prev">Previous</button><button id="next" class="pri">Next question</button></div>
+  </section>
+
+  <section id="error" hidden>
+    <h1>Can't show the exam here</h1>
+    <p id="errMsg"></p>
+    <p id="errDetail" class="mute"></p>
+  </section>
+
+  <section id="done" hidden>
+    <h1>Exam submitted</h1>
+    <p class="big" id="score"></p>
+  </section>
+
+  <div class="timing">
+    <label><input type="checkbox" id="showTimes"> Show timings</label>
+    <div id="timesBox" hidden><ol id="times"></ol></div>
+  </div>
+</main>
+
+<script type="module" src="app.js"></script>
+</body>
+</html>

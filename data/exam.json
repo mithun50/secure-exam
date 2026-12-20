@@ -1,0 +1,10 @@
+{
+  "title": "Sample exam",
+  "questions": [
+    { "id": "q1", "text": "Which gas makes up most of Earth's atmosphere?", "options": ["Oxygen", "Nitrogen", "Carbon dioxide", "Argon"], "answer": 1 },
+    { "id": "q2", "text": "What is the time complexity of binary search on a sorted array of n items?", "options": ["O(n)", "O(n log n)", "O(log n)", "O(1)"], "answer": 2 },
+    { "id": "q3", "text": "Which planet has the shortest year?", "options": ["Mercury", "Venus", "Mars", "Neptune"], "answer": 0 },
+    { "id": "q4", "text": "In HTTP, which status code means the requested resource was not found?", "options": ["301", "403", "500", "404"], "answer": 3 },
+    { "id": "q5", "text": "Which data structure works on a first-in, first-out basis?", "options": ["Stack", "Queue", "Tree", "Hash map"], "answer": 1 }
+  ]
+}

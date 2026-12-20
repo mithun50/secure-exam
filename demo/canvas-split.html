@@ -1,0 +1,303 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Protected quiz renderer</title>
+<meta name="claude:search" content="A demo of a quiz page that draws questions as split, flickering canvas frames so a single screenshot or Circle to Search capture gets only noisy fragments. You answer sample questions, toggle protection layers, and test what one captured frame looks like. Resembles exam lockdown or anti-cheat proctoring tools.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;600&family=Sofia+Sans+Condensed:wght@800&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#120d0b);--ink:light-dark(#111,#f3ece8);--mute:light-dark(#5c5552,#b3a8a2);--acc:light-dark(#ff4a1c,#ff6a40);--line:light-dark(#e6e1de,#2c2420);--card:light-dark(#fff,#1a1311)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 "Instrument Sans",system-ui,sans-serif;overflow-x:clip}
+pre,.scroll{overflow-x:auto}code{overflow-wrap:anywhere}
+h1,h2{font-family:"Sofia Sans Condensed","Arial Narrow",sans-serif;font-weight:800;line-height:1.05;margin:0}
+h1{font-size:clamp(32px,6vw,52px)}h2{font-size:clamp(26px,4vw,36px);margin-bottom:12px}
+header{background:var(--acc);color:#fff;padding:28px 16px 30px}
+header p{margin:8px 0 0;max-width:62ch;font-size:17px}
+.wrap{max-width:1240px;margin:0 auto;padding:0 16px}
+main .wrap{display:grid;grid-template-columns:minmax(0,1.7fr) minmax(0,1fr);gap:28px;padding-top:28px;padding-bottom:28px}
+@media(max-width:860px){main .wrap{grid-template-columns:minmax(0,1fr)}}
+.stage{border:2px solid var(--ink);border-radius:14px;background:var(--card);padding:14px;position:relative}
+.bar{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;font-size:14px;color:var(--mute);margin-bottom:10px}
+#cv{display:block;width:100%;height:auto;color:var(--ink);background-color:var(--card);border-radius:8px;touch-action:manipulation;-webkit-touch-callout:none;user-select:none;-webkit-user-select:none}
+.opts{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin-top:12px}
+button{font:600 16px/1 "Instrument Sans",sans-serif;min-height:44px;border-radius:10px;border:2px solid var(--ink);background:transparent;color:var(--ink);cursor:pointer;padding:0 14px}
+button:focus-visible,input:focus-visible{outline:3px solid var(--acc);outline-offset:2px}
+button.pri{background:var(--ink);color:var(--bg)}
+button.ok{background:#1f8a4c;border-color:#1f8a4c;color:#fff}button.bad{background:var(--acc);border-color:var(--acc);color:#fff}
+.nav{display:flex;gap:10px;justify-content:space-between;margin-top:12px;flex-wrap:wrap}
+.shield{position:absolute;inset:0;border-radius:14px;background:var(--ink);color:var(--bg);display:none;place-items:center;text-align:center;padding:20px;font-weight:600}
+.stage.hidden .shield{display:grid}
+aside h3{margin:0 0 6px;font-size:17px}
+.tog{display:flex;gap:12px;align-items:flex-start;padding:10px 0;border-bottom:1px solid var(--line)}
+.tog input{width:22px;height:22px;accent-color:var(--acc);flex:none;margin-top:2px}
+.tog small{display:block;color:var(--mute);font-size:14px}
+.tog label{cursor:pointer}
+#shot{margin-top:16px}#shot canvas{width:100%;border:2px dashed var(--acc);border-radius:8px;display:block;margin-top:8px}
+#log{font-size:13px;color:var(--mute);margin-top:6px;min-height:1.5em}
+section{border-top:2px solid var(--ink)}
+section .wrap{padding-top:28px;padding-bottom:32px}
+.rows{display:grid;gap:8px;max-width:900px}
+.row{display:grid;grid-template-columns:minmax(0,13em) minmax(0,1fr);gap:12px;align-items:center}
+.track{height:28px;background:var(--line);border-radius:6px;overflow:hidden;display:flex}
+.track i{display:block;height:100%}
+.track .w{background:var(--mute)}.track .n{background:var(--acc)}
+.key{font-size:14px;color:var(--mute);margin:10px 0 0}
+@media(max-width:600px){.row{grid-template-columns:minmax(0,1fr)}}
+.grid2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:24px}
+@media(max-width:860px){.grid2{grid-template-columns:minmax(0,1fr)}}
+pre{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px;font-size:13.5px;line-height:1.5;margin:8px 0 0}
+.copy{min-height:36px;font-size:14px;float:right}
+footer{background:var(--ink);color:var(--bg);padding:20px 16px;font-size:14px}
+@media(prefers-reduced-motion:reduce){*{scroll-behavior:auto}}
+</style>
+</head>
+<body>
+<header><div class="wrap">
+<h1>Questions that a screenshot can't read</h1>
+<p>Each question is drawn on a canvas and split into complementary frames that alternate every screen refresh. Your eye blends them into clear text, but a screenshot or Circle to Search grabs one frame: noisy fragments with your watermark on top.</p>
+</div></header>
+
+<main><div class="wrap">
+<div>
+<div class="stage" id="stage">
+<div class="bar"><span id="qn">Question 1 of 4</span><span id="score">Score 0</span></div>
+<canvas id="cv" aria-label="Protected question. Text is drawn as an image." role="img"></canvas>
+<div class="opts" id="opts"></div>
+<div class="nav"><button id="prev">Previous</button><button id="next" class="pri">Next question</button></div>
+<div class="shield" id="shieldMsg">Hidden while the quiz is out of focus.<br>Tap here to continue.</div>
+</div>
+<p class="key">Sample questions. Candidate ID shown in the watermark: <b id="uid"></b></p>
+</div>
+
+<aside>
+<h3>Protection layers</h3>
+<div id="togs"></div>
+<div id="shot">
+<button id="cap">Capture one frame</button>
+<div id="log">See exactly what a screenshot would get.</div>
+</div>
+</aside>
+</div></main>
+
+<section><div class="wrap">
+<h2>What each layer actually stops</h2>
+<p style="max-width:70ch">The browser cannot block the operating system's screenshot, so every web-only measure makes capture <b>useless or traceable</b>, not impossible. Grey is partly stopped; vermilion is stopped.</p>
+<div class="rows" id="threats"></div>
+</div></section>
+
+<section><div class="wrap">
+<h2>For a real block, set FLAG_SECURE in the app wrapper</h2>
+<div class="grid2">
+<div>
+<p>Ship the PWA inside a thin Android wrapper (Capacitor, or a WebView activity) and set <code>FLAG_SECURE</code>. Android then shows black in screenshots and screen recordings, and Circle to Search reports that it can't capture the screen. A plain Trusted Web Activity runs in Chrome's window, so it can't set the flag.</p>
+<button class="copy" data-c="k1">Copy</button>
+<pre id="k1">// android/app/src/main/java/.../MainActivity.java (Capacitor)
+import android.os.Bundle;
+import android.view.WindowManager;
+import com.getcapacitor.BridgeActivity;
+
+public class MainActivity extends BridgeActivity {
+  @Override
+  public void onCreate(Bundle savedInstanceState) {
+    super.onCreate(savedInstanceState);
+    getWindow().setFlags(
+      WindowManager.LayoutParams.FLAG_SECURE,
+      WindowManager.LayoutParams.FLAG_SECURE);
+  }
+}</pre>
+</div>
+<div>
+<p>On iOS there is no flag, but you can detect capture and blank the screen. Keep the split frames running in both wrappers, and in the browser version, for people who open the PWA directly.</p>
+<button class="copy" data-c="k2">Copy</button>
+<pre id="k2">// iOS (Swift): hide content while recording or mirroring
+NotificationCenter.default.addObserver(
+  forName: UIScreen.capturedDidChangeNotification,
+  object: nil, queue: .main) { _ in
+  webView.isHidden = UIScreen.main.isCaptured
+}
+// Screenshots can only be detected after the fact:
+NotificationCenter.default.addObserver(
+  forName: UIApplication.userDidTakeScreenshotNotification,
+  object: nil, queue: .main) { _ in
+  webView.evaluateJavaScript("reportScreenshot()")
+}</pre>
+</div>
+</div>
+<p style="max-width:75ch;margin-top:20px"><b>Real DRM option:</b> render each question server-side as a short video encrypted with Widevine L1 and play it through Encrypted Media Extensions. On most Android phones, protected video shows black in screenshots even in Chrome. It needs a licence server (a paid service such as a multi-DRM provider), so it's worth it only for high-stakes exams.</p>
+<p style="max-width:75ch"><b>Keep answers off the client.</b> This demo decodes an obfuscated bundle in the browser, so anyone with DevTools can recover it. In production, send one question at a time, encrypted per session, or as a server-rendered image, and check answers on the server.</p>
+</div></section>
+
+<footer><div class="wrap">Nothing stops a second phone's camera. Pair these layers with per-candidate watermarks, randomised question order and server-side time limits.</div></footer>
+
+<script>
+{
+const BLOB="MFM/fSSA6Lf7SXZsLtWjm7tVbHdz2fqF8xBoe23W8pft6HgNVC6Cp8DgVBBDPZH4071fGQlo1rLM8h8vHA2K4cyNs25qWETJp5K6IyscIIT5u6wuNAV0kKeZqiw3Bnea56q83gF1RGKurNfFTCgTNdfjz81UMBgHi/GRlBdxEiyDzb3471cvQHDP+PTiVzoBb8Gt8/AKOBlt0fftvlE3GXkr1czJtEphEzPaltq3BihaKt+dz+oVdgM+hZ3Kpx9rFEpx7qnYsHtxL32q59CuChRQI/y6hf0QLVln+PytulQkb11Cz7iG4jwoRA3Mz47qGjpXDoumwfISMl8WqerbuwMIbWBn1K+Us0h0dy7Gqo27S2VzZN6/g/cQfHF/0O3ap+pSThwByM3WslYRXCvApJmOSBJDOdi8gZ1EBk1g3rrlja04MxRvgo7M9yVsSDLV94PvLXRQOPmt0I0ACjI+mLzglM8OOlk0kvSA105xTSyeuIDZF2RJcJf4gJQMZ0E3ntr+6aZNKxMzzvrwrlQtHXXcsr66CDVSOeunp64TcFQpfI3fhPZINQNwl8iM5lI8GQWB3tfoQCNeDQ==";
+const KEY="k7#Qz!p9";
+const decode=()=>{const s=atob(BLOB),b=new Uint8Array(s.length);for(let i=0;i<s.length;i++)b[i]=s.charCodeAt(i)^KEY.charCodeAt(i%KEY.length)^(i*31&255);return JSON.parse(new TextDecoder().decode(b))};
+const Q=decode();
+const uid="CAND-"+Math.random().toString(36).slice(2,8).toUpperCase();
+document.getElementById('uid').textContent=uid;
+
+const opt={split:true,slices:2,noise:true,mark:true,focus:true,hold:false,keys:true};
+const TOG=[
+["split","Split into alternating frames","Each frame holds a random share of the text pixels. One capture gets only part of it."],
+["noise","Add matching noise","Each frame gets random dots at the same density as the text, so OCR and Lens can't tell text from noise."],
+["mark","Moving candidate watermark","Your ID and the time are stamped on every frame, so a leaked image can be traced to you."],
+["focus","Hide when the quiz loses focus","Blanks the question when the tab, app switcher, an overlay or a desktop snipping tool takes focus."],
+["keys","Block copy, select and shortcuts","Stops right-click, text selection, drag, printing and the PrintScreen key, and blanks the screen on Ctrl/Cmd+Shift."],
+["hold","Hold to reveal","The question shows only while you press it. Circle to Search needs your finger on the navigation bar, which ends the press."]];
+const togs=document.getElementById('togs');
+togs.innerHTML=TOG.map(([k,t,d])=>`<div class="tog"><input type="checkbox" id="t-${k}" ${opt[k]?'checked':''}><label for="t-${k}">${t}<small>${d}</small></label></div>`).join('')+
+`<div class="tog"><input type="checkbox" id="t-three"><label for="t-three">Use three frames instead of two<small>Each capture gets a third of the text. The question looks fainter on screen.</small></label></div>`;
+
+const cv=document.getElementById('cv'),ctx=cv.getContext('2d');
+const stage=document.getElementById('stage');
+let cur=0,score=0,picked={},frames=[],W=0,H=0,dpr=1,hidden=false,holding=false,fi=0;
+
+function colors(){const s=getComputedStyle(cv);return{ink:s.color,bg:s.backgroundColor}}
+function wrapText(c,t,maxW){const w=t.split(' '),out=[];let l='';for(const x of w){const n=l?l+' '+x:x;if(c.measureText(n).width>maxW&&l){out.push(l);l=x}else l=n}out.push(l);return out}
+
+function layout(c,q,w){
+  const pad=22*dpr,fs=Math.round(Math.max(19,Math.min(26,w/dpr/24))*dpr),of=Math.round(fs*0.82);
+  c.font=`700 ${fs}px "Instrument Sans",sans-serif`;
+  const ql=wrapText(c,q.q,w-pad*2);
+  c.font=`600 ${of}px "Instrument Sans",sans-serif`;
+  const ol=q.o.map((o,i)=>wrapText(c,String.fromCharCode(65+i)+'.  '+o,w-pad*2));
+  const h=pad*2+ql.length*fs*1.25+fs*0.6+ol.reduce((a,l)=>a+l.length*of*1.3+of*0.35,0);
+  return{pad,fs,of,ql,ol,h:Math.ceil(h)};
+}
+
+function build(){
+  dpr=Math.min(2,window.devicePixelRatio||1);
+  W=Math.round(cv.clientWidth*dpr)||Math.round(600*dpr);
+  const off=document.createElement('canvas'),oc=off.getContext('2d');
+  const L=layout(oc,Q[cur],W);H=L.h;off.width=W;off.height=H;
+  cv.width=W;cv.height=H;
+  const {ink,bg}=colors();
+  oc.fillStyle='#000';oc.textBaseline='top';
+  let y=L.pad;oc.font=`700 ${L.fs}px "Instrument Sans",sans-serif`;
+  for(const l of L.ql){oc.fillText(l,L.pad,y);y+=L.fs*1.25}
+  y+=L.fs*0.6;oc.font=`600 ${L.of}px "Instrument Sans",sans-serif`;
+  for(const ls of L.ol){for(const l of ls){oc.fillText(l,L.pad,y);y+=L.of*1.3}y+=L.of*0.35}
+  const src=oc.getImageData(0,0,W,H).data;
+  const n=opt.split?opt.slices:1;
+  const parse=c=>{const m=c.match(/[\d.]+/g).map(Number);return m};
+  const I=parse(ink),B=parse(bg);
+  // count ink pixels for matched noise density
+  let ink_n=0;for(let i=3;i<src.length;i+=4)if(src[i]>40)ink_n++;
+  const density=Math.min(.18,ink_n/(W*H)/n*0.9);
+  frames=[];
+  const imgs=[];for(let f=0;f<n;f++){const im=oc.createImageData(W,H);imgs.push(im)}
+  const blk=Math.max(1,Math.round(dpr)); // assign 1-2px blocks so frames stay crisp
+  for(let y2=0;y2<H;y2++)for(let x=0;x<W;x++){
+    const p=(y2*W+x)*4,a=src[p+3]/255;
+    const bx=(x/blk|0),by=(y2/blk|0);
+    const own=n===1?0:(hash(bx,by)%n);
+    for(let f=0;f<n;f++){
+      const d=imgs[f].data;let k=0;
+      if(f===own&&a>0)k=a;
+      else if(opt.noise&&n>1&&a===0&&rnd()<density)k=0.9;
+      d[p]=B[0]+(I[0]-B[0])*k;d[p+1]=B[1]+(I[1]-B[1])*k;d[p+2]=B[2]+(I[2]-B[2])*k;d[p+3]=255;
+    }
+  }
+  for(const im of imgs){const c=document.createElement('canvas');c.width=W;c.height=H;c.getContext('2d').putImageData(im,0,0);frames.push(c)}
+}
+let seed=Math.random()*1e9|0;
+function hash(x,y){let h=(x*374761393+y*668265263+seed)|0;h=(h^(h>>>13))*1274126177|0;return (h^(h>>>16))>>>0}
+function rnd(){seed=(seed*1664525+1013904223)|0;return (seed>>>0)/4294967296}
+
+function mark(c,t){
+  if(!opt.mark)return;
+  const {ink}=colors();c.save();c.globalAlpha=.13;c.fillStyle=ink;
+  c.font=`600 ${13*dpr}px "Instrument Sans",sans-serif`;
+  const txt=uid+'  '+new Date().toLocaleTimeString();
+  const off=(t/60)%(240*dpr);
+  c.translate(W/2,H/2);c.rotate(-0.35);
+  for(let y=-H;y<H;y+=46*dpr)for(let x=-W-240*dpr;x<W;x+=240*dpr)c.fillText(txt,x+off+(y/46%2?120*dpr:0),y);
+  c.restore();
+}
+
+function draw(t){
+  if(frames.length){
+    if(hidden||(opt.hold&&!holding)){
+      const {ink,bg}=colors();ctx.fillStyle=bg;ctx.fillRect(0,0,W,H);ctx.fillStyle=ink;ctx.globalAlpha=.6;
+      ctx.font=`600 ${16*dpr}px "Instrument Sans",sans-serif`;ctx.textBaseline='middle';
+      ctx.fillText(hidden?'Hidden':'Press and hold to read the question',22*dpr,H/2);ctx.globalAlpha=1;
+    }else{
+      fi=(fi+1)%frames.length;ctx.drawImage(frames[fi],0,0);mark(ctx,t);
+    }
+  }
+  requestAnimationFrame(draw);
+}
+
+function renderOpts(){
+  const q=Q[cur],p=picked[cur];
+  document.getElementById('opts').innerHTML=q.o.map((_,i)=>{
+    const L=String.fromCharCode(65+i);let cls='';
+    if(p!==undefined){if(i===q.a)cls='ok';else if(i===p)cls='bad'}
+    return `<button data-i="${i}" class="${cls}" aria-label="Option ${L}">${L}</button>`}).join('');
+  document.getElementById('qn').textContent=`Question ${cur+1} of ${Q.length}`;
+  document.getElementById('score').textContent=`Score ${score}`;
+  document.getElementById('prev').disabled=cur===0;
+  document.getElementById('next').textContent=cur===Q.length-1?'Start again':'Next question';
+}
+function go(i){cur=i;seed=Math.random()*1e9|0;build();renderOpts();document.getElementById('shot').querySelector('canvas')?.remove()}
+
+document.getElementById('opts').addEventListener('click',e=>{const b=e.target.closest('button');if(!b||picked[cur]!==undefined)return;const i=+b.dataset.i;picked[cur]=i;if(i===Q[cur].a)score++;renderOpts()});
+document.getElementById('prev').onclick=()=>cur>0&&go(cur-1);
+document.getElementById('next').onclick=()=>{if(cur===Q.length-1){picked={};score=0;go(0)}else go(cur+1)};
+
+togs.addEventListener('change',e=>{const id=e.target.id.slice(2);if(id==='three')opt.slices=e.target.checked?3:2;else opt[id]=e.target.checked;build()});
+
+// focus / visibility shield
+const hide=v=>{if(!opt.focus&&v)return;hidden=v;stage.classList.toggle('hidden',v)};
+document.addEventListener('visibilitychange',()=>hide(document.hidden));
+addEventListener('blur',()=>hide(true));
+addEventListener('pagehide',()=>hide(true));
+stage.addEventListener('click',e=>{if(hidden&&e.target.id==='shieldMsg')hide(false)});
+addEventListener('focus',()=>{});
+
+// key & copy guards
+const stop=e=>{if(opt.keys)e.preventDefault()};
+for(const ev of['contextmenu','copy','cut','dragstart','selectstart'])document.addEventListener(ev,e=>{if(ev==='selectstart'&&e.target.closest?.('pre'))return;stop(e)});
+addEventListener('beforeprint',()=>hide(true));
+addEventListener('keydown',e=>{
+  if(!opt.keys)return;
+  if(e.key==='PrintScreen'){e.preventDefault();hide(true);try{navigator.clipboard.writeText('')}catch{}}
+  if((e.ctrlKey||e.metaKey)&&e.shiftKey)hide(true); // Win+Shift+S, Cmd+Shift+3/4/5
+  if((e.ctrlKey||e.metaKey)&&['p','s','c','u'].includes(e.key.toLowerCase()))e.preventDefault();
+});
+addEventListener('keyup',e=>{if(e.key==='PrintScreen'){try{navigator.clipboard.writeText('')}catch{}}});
+
+// hold to reveal
+const hs=e=>{holding=true},he=()=>{holding=false};
+cv.addEventListener('pointerdown',hs);addEventListener('pointerup',he);addEventListener('pointercancel',he);cv.addEventListener('pointerleave',he);
+
+// capture test
+document.getElementById('cap').onclick=()=>{
+  const box=document.getElementById('shot');box.querySelector('canvas')?.remove();
+  const c=document.createElement('canvas');c.width=W;c.height=H;const x=c.getContext('2d');
+  if(hidden){x.fillStyle=colors().bg;x.fillRect(0,0,W,H)}else{x.drawImage(frames[(fi+1)%frames.length],0,0);mark(x,performance.now())}
+  box.appendChild(c);
+  document.getElementById('log').textContent=frames.length>1?`One frame of ${frames.length}: about ${Math.round(100/frames.length)}% of the text, mixed with noise.`:'Splitting is off, so the whole question is captured.';
+};
+
+// copy buttons
+document.querySelectorAll('.copy').forEach(b=>b.onclick=async()=>{try{await navigator.clipboard.writeText(document.getElementById(b.dataset.c).textContent);b.textContent='Copied'}catch{b.textContent='Select and copy'}setTimeout(()=>b.textContent='Copy',1500)});
+
+// threats
+const T=[["Copy, select, inspect page",95,"n"],["Text recognition on a screenshot",75,"w"],["Circle to Search / Lens",70,"w"],["A person reading a screenshot",35,"w"],["Leaks shared online",70,"w"],["Screen recording",25,"w"],["Second phone camera",5,"w"],["Native app + FLAG_SECURE",100,"n"]];
+document.getElementById('threats').innerHTML=T.map(([t,v,c])=>`<div class="row"><span>${t}</span><div class="track" role="img" aria-label="${t}: about ${v}% stopped"><i class="${c}" style="width:${v}%"></i></div></div>`).join('');
+
+let rt;const ro=new ResizeObserver(()=>{clearTimeout(rt);rt=setTimeout(build,120)});ro.observe(cv);
+new MutationObserver(build).observe(document.documentElement,{attributes:true,attributeFilter:['data-theme']});
+matchMedia('(prefers-color-scheme: dark)').addEventListener('change',build);
+(document.fonts?.ready||Promise.resolve()).then(()=>{go(0);requestAnimationFrame(draw)});
+}
+</script>
+</body>
+</html>
