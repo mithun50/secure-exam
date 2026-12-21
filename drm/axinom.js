@@ -50,8 +50,8 @@ export function axinomDrm({ scheme }) {
     mode: 'axinom', scheme,
     order: ['widevine', 'playready'],
     systems: {
-      widevine: { url: process.env.AXINOM_WV_URL || 'https://drm-widevine-licensing.axprod.net/AcquireLicense', tokenUrl: '/api/license/token', robustness: hw ? 'HW_SECURE_ALL' : 'SW_SECURE_CRYPTO', ...(cert ? { serverCertificate: cert } : {}) },
-      playready: { url: process.env.AXINOM_PR_URL || 'https://drm-playready-licensing.axprod.net/AcquireLicense', tokenUrl: '/api/license/token', robustness: hw ? '3000' : '2000' }
+      widevine: { url: process.env.AXINOM_WV_URL || 'https://drm-widevine-licensing.axprod.net/AcquireLicense', tokenUrl: '/api/license/token', robustness: hw ? ['HW_SECURE_ALL', 'HW_SECURE_DECODE'] : ['HW_SECURE_ALL', 'HW_SECURE_DECODE', 'SW_SECURE_DECODE', 'SW_SECURE_CRYPTO'], ...(cert ? { serverCertificate: cert } : {}) },
+      playready: { url: process.env.AXINOM_PR_URL || 'https://drm-playready-licensing.axprod.net/AcquireLicense', tokenUrl: '/api/license/token', robustness: hw ? ['3000'] : ['3000', '2000'] }
     },
     // Server-side only (not serialised to the browser): headers for one licence request.
     tokenHeaders(session) {

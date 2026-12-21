@@ -46,11 +46,11 @@ const token = page => page.evaluate(() => localStorage.getItem('secure-exam-toke
   } finally { await page.close(); srv.stop() }
 }
 
-// ---- access codes: an unsupported device does not use up the code; no start button during boot ----
+// ---- FALLBACK=block + access codes: an unsupported device does not use up the code; no start button during boot ----
 {
   const file = path.join(ROOT, 'test', '.candidates.resilience.json');
   writeFileSync(file, JSON.stringify([{ code: 'XYZ789', name: 'Meera' }]));
-  const srv = await startServer({ CANDIDATES_FILE: file });
+  const srv = await startServer({ CANDIDATES_FILE: file, FALLBACK: 'block' });
   try {
     const ctx1 = await browser.newContext();
     await ctx1.addInitScript(() => { navigator.requestMediaKeySystemAccess = () => Promise.reject(new DOMException('unsupported', 'NotSupportedError')) });
@@ -80,6 +80,60 @@ const token = page => page.evaluate(() => localStorage.getItem('secure-exam-toke
     check(!(await p3.isHidden('#code')) && await p3.isHidden('#name'), 'then the form asks for the access code, not a name');
     await p3.close();
   } finally { srv.stop(); rmSync(file, { force: true }) }
+}
+
+// ---- no hardware DRM (iPhone, old Android, L3 phones): basic protection with the split-frame canvas ----
+{
+  const srv = await startServer({ SHOW_SCORE: 'true' });
+  const ctx = await browser.newContext();
+  await ctx.addInitScript(() => { navigator.requestMediaKeySystemAccess = () => Promise.reject(new DOMException('unsupported', 'NotSupportedError')) });
+  const page = await ctx.newPage(); page.on('dialog', d => d.accept());
+  try {
+    await page.goto(srv.base + '/');
+    await page.waitForSelector('#intro:not([hidden])');
+    await page.fill('#name', 'Old phone'); await page.click('#startBtn');
+    await page.waitForSelector('#exam:not([hidden])', { timeout: 15000 });
+    await page.waitForFunction(() => document.getElementById('stage').getAttribute('aria-busy') === 'false');
+    const st = await page.evaluate(() => ({ canvas: !document.getElementById('qc').hidden, video: !document.getElementById('qv').hidden, banner: document.getElementById('devBanner').textContent, label: document.getElementById('drmName').textContent }));
+    check(st.canvas && !st.video && /basic protection/.test(st.banner) && st.label === 'basic protection', 'without hardware DRM the exam runs with basic protection and says so');
+    // two captures taken at different moments show different, partial frames
+    const grab = () => page.evaluate(() => { const c = document.getElementById('qc'), d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data; let ink = 0; for (let i = 0; i < d.length; i += 4) if (d[i] < 150) ink++; return ink });
+    const a1 = await grab(); await page.waitForTimeout(50); const a2 = await grab();
+    check(a1 > 0 && a2 > 0, `a capture gets one frame with part of the text (${a1} and ${a2} dark pixels)`);
+    for (let i = 0; i < 5; i++) { await page.click('#opts button >> nth=0'); await page.click('#next'); await page.waitForFunction(() => document.getElementById('stage').getAttribute('aria-busy') === 'false') }
+    await page.waitForSelector('#confirm:not([hidden])'); await page.click('#confirmYes');
+    await page.waitForSelector('#done:not([hidden])', { timeout: 15000 });
+    const line = (await import('node:fs')).readFileSync(path.join(srv.dir, 'results.jsonl'), 'utf8').trim().split('\n').map(JSON.parse)[0];
+    check(line.protection === 'fallback' && line.answered === 5, 'the result records that basic protection was used');
+  } finally { await ctx.close(); srv.stop() }
+}
+
+// ---- FALLBACK=block: such a device is refused with a clear message ----
+{
+  const srv = await startServer({ FALLBACK: 'block' });
+  const ctx = await browser.newContext();
+  await ctx.addInitScript(() => { navigator.requestMediaKeySystemAccess = () => Promise.reject(new DOMException('unsupported', 'NotSupportedError')) });
+  const page = await ctx.newPage();
+  try {
+    await page.goto(srv.base + '/'); await page.waitForSelector('#intro:not([hidden])');
+    await page.fill('#name', 'X'); await page.click('#startBtn');
+    await page.waitForSelector('#error:not([hidden])', { timeout: 15000 });
+    check(/check\.html/.test(await page.textContent('#errMsg')), 'with FALLBACK=block the device is refused and pointed to the device check');
+    const r = await srv.call('/api/exam/start', { body: { name: 'Y', protection: 'fallback' } });
+    check(r.status === 403, 'the server also refuses a fallback start when FALLBACK=block');
+  } finally { await ctx.close(); srv.stop() }
+}
+
+// ---- device check page ----
+{
+  const srv = await startServer();
+  const page = await browser.newPage();
+  try {
+    await page.goto(srv.base + '/check.html');
+    await page.waitForFunction(() => document.getElementById('verdict').textContent !== 'Checking…', null, { timeout: 20000 });
+    const v = await page.textContent('#verdict'), n = await page.locator('#rows tr').count();
+    check(/^(Yes|Partly|No)/.test(v) && n > 10, `the device check page reports a verdict and ${n} details ("${v.slice(0, 60)}…")`);
+  } finally { await page.close(); srv.stop() }
 }
 
 await browser.close();

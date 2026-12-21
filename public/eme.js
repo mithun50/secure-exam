@@ -67,17 +67,27 @@ function unwrapPlayReady(message) {
 }
 
 // ---- choose a key system ----
+// Tries each system, each accepted security level (strongest first) and a few H.264 profiles,
+// because some secure decoders only report Baseline/Main support.
+const FALLBACK_CODECS = ['avc1.42e01e', 'avc1.4d401f', 'avc1.640028'];
+const HARDWARE_LEVELS = new Set(['HW_SECURE_ALL', 'HW_SECURE_DECODE', '3000']);
 export async function chooseKeySystem(drm, codec) {
   const tried = [];
+  const codecs = [...new Set([codec, ...FALLBACK_CODECS])];
   for (const name of drm.order) {
     const cfg = drm.systems[name];
-    const conf = {
-      initDataTypes: [name === 'clearkey' ? 'keyids' : 'cenc'],
-      videoCapabilities: [{ contentType: `video/mp4; codecs="${codec}"`, robustness: cfg.robustness || '', encryptionScheme: drm.scheme }],
-      distinctiveIdentifier: 'optional', persistentState: 'optional', sessionTypes: ['temporary']
-    };
-    try { return { name, cfg, access: await navigator.requestMediaKeySystemAccess(KEY_SYSTEMS[name], [conf]) } }
-    catch (e) { tried.push(`${name}${cfg.robustness ? ' (' + cfg.robustness + ')' : ''}`) }
+    const levels = [].concat(cfg.robustness ?? '');
+    for (const robustness of levels) {
+      const conf = {
+        initDataTypes: [name === 'clearkey' ? 'keyids' : 'cenc'],
+        videoCapabilities: codecs.map(c => ({ contentType: `video/mp4; codecs="${c}"`, robustness, encryptionScheme: drm.scheme })),
+        distinctiveIdentifier: 'optional', persistentState: 'optional', sessionTypes: ['temporary']
+      };
+      try {
+        const access = await navigator.requestMediaKeySystemAccess(KEY_SYSTEMS[name], [conf]);
+        return { name, cfg, access, robustness, hardware: HARDWARE_LEVELS.has(robustness) };
+      } catch (e) { tried.push(`${name}${robustness ? ' ' + robustness : ''}`) }
+    }
   }
   const err = new Error(`No supported DRM on this device. Tried: ${tried.join(', ')}.`);
   err.code = 'NO_DRM'; throw err;
@@ -109,8 +119,8 @@ export class SecurePlayer {
     if (!window.isSecureContext) throw new Error('DRM needs HTTPS (or localhost).');
     if (!navigator.requestMediaKeySystemAccess) throw new Error('This browser has no Encrypted Media Extensions.');
     const t0 = performance.now();
-    const { name, cfg, access } = await chooseKeySystem(drm, codec);
-    this.system = name;
+    const { name, cfg, access, robustness } = await chooseKeySystem(drm, codec);
+    this.system = name; this.robustness = robustness;
     const kids = kidsHex.map(hex2b);
     const mk = await access.createMediaKeys();
     if (cfg.serverCertificate) {
@@ -172,7 +182,7 @@ export class SecurePlayer {
       throw missing.length && /Timed out/.test(err.message) ? new Error(`${err.message} Missing: ${missing.join(', ')}.`) : err;
     });
     this.opened = true;
-    return { system: name, ms: performance.now() - t0 };
+    return { system: name, robustness, ms: performance.now() - t0 };
   }
 
   // Swap in a question: new MediaSource on the same <video>, same MediaKeys.

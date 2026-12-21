@@ -31,6 +31,7 @@ npm test                                # all tests (browser tests need Playwrig
 | `SHOW_SCORE` | `false` (default), `true` | Show the score on submit. Off by default: a score per attempt lets anyone work out the answers by trial |
 | `data/candidates.json` | `[{"code":"ABC123","name":"Asha"}]` | Optional. When present, candidates start with an access code (any letter case), and each code starts only one exam |
 | `ADMIN_TOKEN` | any secret | Enables `POST /api/admin/reset-code` with `{"code":"ABC123"}` and header `Authorization: Bearer <ADMIN_TOKEN>`, to let a candidate start again (their unfinished exam is closed and recorded) |
+| `FALLBACK` | `canvas` (default), `block` | What devices without hardware DRM get (see below) |
 | `TRUST_PROXY` | `1` | Set when a reverse proxy or tunnel (nginx, serveo) is in front, so the start rate limit is per candidate, not per proxy |
 | `STARTS_PER_MIN` | `60` | Exam starts allowed per client address per minute |
 | `PORT` | `8080` | |
@@ -92,14 +93,35 @@ security (Widevine `HW_SECURE_ALL`, PlayReady `3000`); devices without it get a 
 "can't show the exam here" message. Set `AXINOM_REQUIRE_HW=false` to let them in without
 screenshot protection.
 
+## Devices without hardware DRM: fallback
+
+Many devices can't do hardware DRM: iPhones and iPads (Apple only allows FairPlay, not built
+yet), old or budget Android phones with only software Widevine (L3), browsers too old for the
+video encoder, Firefox, Edge in `widevine-test` mode, and in-app browsers (WhatsApp, Telegram,
+Instagram) that block DRM.
+
+By default (`FALLBACK=canvas`) these devices still take the exam with **basic protection**:
+the question is drawn on a canvas and its pixels are split at random between alternating
+frames with matching noise. The eye blends them; a screenshot or Circle to Search captures
+one frame with about half the text mixed with noise. This makes text recognition unreliable
+but a person can still read a captured frame, so treat it as a deterrent. Each result in
+`data/results.jsonl` records `"protection": "hardware"` or `"fallback"`. Set `FALLBACK=block`
+to refuse such devices instead (they are refused before an access code is used).
+
+**Device check page:** open `/check.html` on a device that fails. It lists the browser,
+Android and Chrome versions, whether it is an in-app browser, the video encoder, and every
+Widevine / PlayReady / FairPlay / ClearKey security level the device accepts, with advice and
+a **Copy results** button. Common fixes it suggests: open the link in Chrome (not an in-app
+browser or incognito), allow "Protected content" in Chrome's site settings, update Chrome.
+
 ## Where captures go black (with hardware DRM)
 
 | Device | Result |
 |---|---|
 | Android, Chrome or installed PWA (Widevine L1, most phones) | Black, including Circle to Search |
-| Windows, Edge with PlayReady hardware DRM | Black on most modern PCs |
-| iPhone, iPad, Mac Safari | Needs FairPlay. Not built yet: use `SCHEME=cbcs` and add a FairPlay adapter |
-| Desktop Chrome on Mac or Linux, Firefox, cheap L3 phones | Not black: refused by default |
+| Windows, Edge with PlayReady hardware DRM | Black on most modern PCs, in `axinom` mode only (`widevine-test` has no PlayReady, so Edge gets the fallback) |
+| iPhone, iPad, Mac Safari | Fallback. Black needs FairPlay (Apple certificate + licence service), not built yet |
+| Desktop Chrome on Mac or Linux, Firefox, L3 phones, Android with old Chrome | Fallback |
 
 ## Measured speed (headless Chromium, ClearKey, local server)
 
@@ -158,6 +180,8 @@ on the page to see the numbers on your own devices.
 | `public/secure-video.js` | WebCodecs H.264 encode, CENC/CBCS encryption, fMP4 boxes |
 | `public/eme.js` | Picks Widevine, PlayReady or ClearKey; one key session per exam; licence exchange; playback |
 | `public/render.js` | Draws a question onto a canvas |
+| `public/fallback.js` | Split-frame canvas for devices without hardware DRM |
+| `public/check.html` | Device check page |
 | `public/app.js` | Exam flow: start, resume, navigation, answers, submit, timer, focus guard |
 | `server.js` | Exam API, licence gate, scoring, results |
 | `drm/widevine-test.js` | Google's public Widevine test servers (key fetch + licence forwarding) |

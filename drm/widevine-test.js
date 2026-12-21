@@ -95,6 +95,6 @@ export function widevineTestDrm({ scheme, pssh }) {
   return {
     mode: 'widevine-test', scheme, order: ['widevine'],
     ...(pssh ? { pssh: pssh.toString('base64') } : {}),
-    systems: { widevine: { url: '/api/license/widevine', auth: true, robustness: hw ? 'HW_SECURE_ALL' : '' } }
+    systems: { widevine: { url: '/api/license/widevine', auth: true, robustness: hw ? ['HW_SECURE_ALL', 'HW_SECURE_DECODE'] : ['HW_SECURE_ALL', 'HW_SECURE_DECODE', 'SW_SECURE_DECODE', 'SW_SECURE_CRYPTO'] } }
   };
 }

@@ -64,7 +64,7 @@ try {
   check(s.status === 200 && seen.keyRequests === 1 && seen.badSignatures === 0, 'start gets a key from the key server with a valid signature');
   const pssh = Buffer.from(s.json.drm.pssh, 'base64');
   const cid = pssh.subarray(34, 50); // field 4 (content id) right after the 32-byte box header
-  check(s.json.drm.mode === 'widevine-test' && s.json.drm.systems.widevine.robustness === 'HW_SECURE_ALL' && pssh.equals(fakeResponse(cid).box) && s.json.kid === fakeResponse(cid).kid.toString('hex'), 'start passes on the key server\'s PSSH unchanged, with its key id, and demands hardware security');
+  check(s.json.drm.mode === 'widevine-test' && s.json.drm.systems.widevine.robustness[0] === 'HW_SECURE_ALL' && pssh.equals(fakeResponse(cid).box) && s.json.kid === fakeResponse(cid).kid.toString('hex'), 'start passes on the key server\'s PSSH unchanged, with its key id, and demands hardware security');
 
   const challenge = randomBytes(300);
   const lic = await fetch(srv.base + '/api/license/widevine', { method: 'POST', headers: { Authorization: 'Bearer ' + s.json.token }, body: challenge });
@@ -83,8 +83,8 @@ try {
     const page = await browser.newPage();
     await page.goto(srv.base + '/');
     await page.fill('#name', 'W2'); await page.click('#startBtn');
-    await page.waitForSelector('#error:not([hidden])', { timeout: 20000 });
-    check(/hardware protection/.test(await page.textContent('#errMsg')), 'without hardware Widevine the page explains that the device is not supported');
+    await page.waitForSelector('#exam:not([hidden])', { timeout: 20000 });
+    check(/basic protection/.test(await page.textContent('#devBanner')), 'without hardware Widevine the exam falls back to basic protection and says so');
 
     // The device must receive exactly the key server's PSSH (the one in the video), not one built
     // in the browser. Stand in for Widevine with ClearKey and record what generateRequest gets.

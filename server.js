@@ -12,6 +12,8 @@
 //                      required to start and each code can start only one exam
 //   ADMIN_TOKEN=...    enables POST /api/admin/reset-code {code} (header "Authorization: Bearer <ADMIN_TOKEN>")
 //                      to let a candidate start again, e.g. after a device problem
+//   FALLBACK=canvas    (default) devices without hardware DRM get basic protection (split-frame
+//                      canvas: screenshots only capture part of each question); FALLBACK=block refuses them
 //   TRUST_PROXY=1      behind a reverse proxy or tunnel: take the client address for the start
 //                      rate limit from the last X-Forwarded-For entry
 import http from 'node:http';
@@ -37,6 +39,7 @@ const MAX_SESSIONS = +process.env.MAX_SESSIONS || 10_000;
 const STARTS_PER_MIN = +process.env.STARTS_PER_MIN || 60; // per client address
 const TRUST_PROXY = process.env.TRUST_PROXY === '1';
 const ADMIN_TOKEN = process.env.ADMIN_TOKEN || '';
+const FALLBACK = process.env.FALLBACK === 'block' ? 'block' : 'canvas';
 const MAX_BODY = 100_000;
 
 if (!['clearkey', 'axinom', 'widevine-test'].includes(MODE)) throw new Error('DRM_MODE must be clearkey, axinom or widevine-test');
@@ -109,7 +112,7 @@ async function finish(s, extra) {
     s.finished = true; s.finishedAt = Date.now();
     const score = s.questions.filter(q => s.answers[q.id]?.choice === q.answer).length;
     s.result = { score, total: s.questions.length, answered: Object.keys(s.answers).length };
-    s.resultLine = { at: new Date().toISOString(), session: s.id, candidate: s.candidate, code: s.code || null, ...s.result, timedOut: Date.now() >= s.expiresAt, ...extra };
+    s.resultLine = { at: new Date().toISOString(), session: s.id, candidate: s.candidate, code: s.code || null, protection: s.protection, ...s.result, timedOut: Date.now() >= s.expiresAt, ...extra };
   }
   if (!s.resultSaved) {
     s.resultWrite ||= appendFile(RESULTS, JSON.stringify(s.resultLine) + '\n').then(() => { s.resultSaved = true }).finally(() => { s.resultWrite = null });
@@ -131,7 +134,7 @@ function saveAnswer(s, qid, choice, seq) {
 
 const routes = {
   'GET /api/config'() {
-    return [200, { codeRequired: !!CODES, mode: MODE, drm: drmConfig(null) }];
+    return [200, { codeRequired: !!CODES, mode: MODE, fallback: FALLBACK, drm: drmConfig(null) }];
   },
 
   // Time left, for the client to keep its countdown right after sleep or a clock change.
@@ -156,6 +159,8 @@ const routes = {
   async 'POST /api/exam/start'(body, _s, req) {
     if (rateLimited(clientAddress(req))) return [429, { error: 'Too many attempts. Wait a minute and try again.' }];
     if (sessions.size >= MAX_SESSIONS) return [503, { error: 'The exam server is full. Try again shortly.' }];
+    const protection = body.protection === 'fallback' ? 'fallback' : 'hardware';
+    if (protection === 'fallback' && FALLBACK === 'block') return [403, { error: 'This exam needs a device with hardware protection.' }];
     let name, code = null;
     if (CODES) {
       code = typeof body.code === 'string' ? normCode(body.code) : '';
@@ -175,7 +180,7 @@ const routes = {
       catch (e) { console.error(e); if (code) usedCodes.delete(code); return [502, { error: 'The Widevine test key server is not answering. Try again shortly.' }] }
     }
     const s = {
-      id, secretHash: sha(secret), candidate: name, code,
+      id, secretHash: sha(secret), candidate: name, code, protection,
       startedAt: Date.now(), expiresAt: Date.now() + EXAM_MS, answers: {}, finished: false,
       ...keys,
       questions: shuffle(EXAM.questions.map(q => ({ ...q })))
@@ -191,6 +196,10 @@ const routes = {
     if (!s) return [401, { error: 'Session not found or expired.' }];
     if (s.finished) return [409, { error: 'This exam has already been submitted.' }];
     if (!active(s)) return [409, { error: 'Time is up for this exam.' }];
+    if (body.protection === 'fallback') { // reopened on a weaker device: record the weaker protection
+      if (FALLBACK === 'block') return [403, { error: 'This exam needs a device with hardware protection.' }];
+      s.protection = 'fallback';
+    }
     return [200, payload(s)];
   },
 

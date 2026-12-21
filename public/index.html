@@ -40,6 +40,7 @@
   <section id="exam" hidden>
     <div class="bar"><span id="qn"></span><span>Protected by <b id="drmName"></b></span></div>
     <div class="stage" id="stage" aria-busy="false">
+      <canvas id="qc" hidden role="img" aria-label="Question"></canvas>
       <video id="qv" muted playsinline disablepictureinpicture disableremoteplayback controlslist="nodownload noplaybackrate noremoteplayback nofullscreen" aria-label="Question, shown as protected video"></video>
       <button id="cover" class="cover">Paused while the exam was out of focus. Tap to continue.</button>
       <div id="stageErr" class="stage-err" role="alert" hidden><p id="stageErrMsg"></p><button id="stageRetry" class="pri">Try again</button></div>

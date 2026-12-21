@@ -2,6 +2,7 @@
 import { buildProtectedVideo, probeEncoder } from './secure-video.js';
 import { SecurePlayer, psshBoxes, hex2b, chooseKeySystem } from './eme.js';
 import { renderQuestion } from './render.js';
+import { SplitFrameStage } from './fallback.js';
 
 const $ = id => document.getElementById(id);
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -10,10 +11,13 @@ const API_TIMEOUT_MS = 15_000;
 const DRM_NAMES = { widevine: 'Widevine', playready: 'PlayReady', clearkey: 'ClearKey (test only)' };
 const BANNERS = {
   clearkey: 'Test mode (ClearKey): questions are encrypted, but screenshots are not blocked.',
-  'widevine-test': "Google's public Widevine test server: for trying hardware protection only. Don't use it for real exams."
+  'widevine-test': "Google's public Widevine test server: for trying hardware protection only. Don't use it for real exams.",
+  fallback: 'This device has no hardware protection, so the exam uses basic protection: screenshots are not blocked, but they only capture part of each question.'
 };
 
 const video = $('qv');
+const fstage = new SplitFrameStage($('qc'));
+let tier = 'drm'; // 'drm' (protected video) or 'fallback' (split-frame canvas)
 let config = null;
 let exam = null, token = null, kid = null, key = null, pssh = null;
 let cur = -1, target = 0, forceShow = false, navRun = null, busy = false;
@@ -66,14 +70,27 @@ async function api(path, body, method = 'POST') {
 }
 
 // ---------- device check: run BEFORE starting, so an access code isn't used up on a device that can't run the exam ----------
+// Returns { tier: 'drm', codec } or, when the device can't do hardware DRM and the exam allows
+// it, { tier: 'fallback', reason }.
 let deviceOk = null;
 function checkDevice() {
   return deviceOk ||= (async () => {
     if (!window.isSecureContext) throw new Error('This exam needs a secure (HTTPS) connection.');
-    if (!navigator.requestMediaKeySystemAccess) { const e = new Error('This browser has no protected-video support.'); e.code = 'NO_DRM'; throw e }
-    const probe = await probeEncoder(960, 720);
-    if (config?.drm) await chooseKeySystem(config.drm, probe.codec);
-    return probe;
+    try {
+      if (!navigator.requestMediaKeySystemAccess || !window.MediaSource) { const e = new Error('This browser has no protected-video support.'); e.code = 'NO_DRM'; throw e }
+      const probe = await probeEncoder(960, 720);
+      if (config?.drm) {
+        const ks = await chooseKeySystem(config.drm, probe.codec);
+        // Software DRM can't stop screenshots; the split-frame canvas does better there.
+        if (!ks.hardware && config.drm.mode !== 'clearkey') { const e = new Error(`Only software DRM (${ks.name} ${ks.robustness || ''}) on this device.`); e.code = 'NO_DRM'; throw e }
+      }
+      return { tier: 'drm', codec: probe.codec };
+    } catch (err) {
+      const unsupported = err.code === 'NO_DRM' || /WebCodecs|encode/.test(err.message);
+      if (unsupported && config?.fallback !== 'block') return { tier: 'fallback', reason: err.message };
+      if (unsupported) err.code = 'NO_DRM';
+      throw err;
+    }
   })().catch(err => { deviceOk = null; throw err });
 }
 
@@ -122,10 +139,14 @@ async function runNav() {
     while (cur !== target || forceShow) {
       forceShow = false;
       const t = target, t0 = performance.now();
-      const seg = await build(t);
-      if (t !== target) continue;
-      const waited = performance.now() - t0;
-      const { ms } = await player.show(seg);
+      let waited = 0, ms;
+      if (tier === 'fallback') ({ ms } = fstage.show(renderQuestion(exam.questions[t], t, exam.questions.length)));
+      else {
+        const seg = await build(t);
+        if (t !== target) continue;
+        waited = performance.now() - t0;
+        ({ ms } = await player.show(seg));
+      }
       cur = t;
       renderChrome();
       logTime(`Q${t + 1} on screen${waited > 5 ? '' : ' (preloaded)'}`, waited + ms);
@@ -234,6 +255,7 @@ async function submit() {
     }
     if (!r) throw lastErr;
     finished = true; clearInterval(timerId); clearInterval(syncId); store(null);
+    fstage.stop();
     await player.close();
     video.removeAttribute('src'); video.load();
     $('confirm').hidden = true;
@@ -278,21 +300,28 @@ async function enter(payload, receivedAt, T = performance.now()) {
   pssh = payload.drm.pssh ? [Uint8Array.from(atob(payload.drm.pssh), c => c.charCodeAt(0))] : psshBoxes(payload.drm, [payload.kid]);
   setDeadline(payload.remainingMs, receivedAt);
   $('who').textContent = `${exam.candidate} · ${exam.sessionId.slice(0, 8).toUpperCase()}`;
-  const banner = BANNERS[payload.drm.mode];
-  $('devBanner').hidden = !banner; $('devBanner').textContent = banner || '';
   setStatus('Preparing secure exam…');
-  const probe = await checkDevice();
-  // Licence and first question in parallel.
-  const [lic] = await Promise.all([
-    player.open(payload.drm, [payload.kid], probe.codec, pssh).then(r => { logTime(`Licence (${r.system})`, r.ms); return r }),
-    build(0)
-  ]);
-  $('drmName').textContent = DRM_NAMES[lic.system] || lic.system;
+  const dev = await checkDevice();
+  tier = dev.tier;
+  const banner = BANNERS[tier === 'fallback' ? 'fallback' : payload.drm.mode];
+  $('devBanner').hidden = !banner; $('devBanner').textContent = banner || '';
+  $('qv').hidden = tier === 'fallback'; $('qc').hidden = tier !== 'fallback';
+  if (tier === 'fallback') {
+    console.warn('Using basic protection:', dev.reason);
+    $('drmName').textContent = 'basic protection';
+  } else {
+    // Licence and first question in parallel.
+    const [lic] = await Promise.all([
+      player.open(payload.drm, [payload.kid], dev.codec, pssh).then(r => { logTime(`Licence (${r.system} ${r.robustness || ''})`, r.ms); return r }),
+      build(0)
+    ]);
+    $('drmName').textContent = DRM_NAMES[lic.system] || lic.system;
+  }
   setView('exam');
   if (document.hidden || !document.hasFocus()) setHidden(true);
   startTimer();
   resendUnsaved();
-  preloadAll();
+  if (tier === 'drm') preloadAll();
   await go(0);
   logTime('Total until first question', performance.now() - T);
 }
@@ -307,10 +336,10 @@ async function start(e) {
   setView('loading'); setStatus('Checking this device…');
   const T = performance.now();
   try {
-    await checkDevice(); // before the access code is used up
+    const dev = await checkDevice(); // before the access code is used up
     setStatus('Starting…');
     const t0 = performance.now();
-    const r = await api('/api/exam/start', body);
+    const r = await api('/api/exam/start', { ...body, protection: dev.tier === 'fallback' ? 'fallback' : 'hardware' });
     token = r.token; store(token);
     logTime('Start exam (server)', performance.now() - T);
     await enter(r, t0, T);
@@ -324,7 +353,7 @@ async function start(e) {
 function fail(err) {
   setView('error');
   $('errMsg').textContent = err.code === 'NO_DRM'
-    ? 'This device or browser cannot show the exam with hardware protection. Use Chrome on an Android phone, or Edge on Windows.'
+    ? 'This exam needs hardware protection, which this device or browser does not have. Try Chrome (not an in-app browser, not incognito) on another Android phone, or Edge on Windows. Open /check.html on this device to see why.'
     : err.message;
   $('errDetail').textContent = err.code === 'NO_DRM' ? err.message : '';
 }
@@ -334,7 +363,8 @@ $('errRetry').onclick = () => location.reload();
 function setHidden(v) {
   if (!exam || finished || $('exam').hidden) return;
   $('stage').classList.toggle('covered', v);
-  if (v) video.pause(); else video.play().catch(() => { });
+  if (tier === 'fallback') fstage.pause(v);
+  else if (v) video.pause(); else video.play().catch(() => { });
 }
 document.addEventListener('visibilitychange', () => document.hidden && setHidden(true));
 addEventListener('blur', () => setHidden(true));
@@ -369,7 +399,11 @@ if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catc
   if (!saved) return setView('intro');
   token = saved; entering = true;
   setStatus('Reopening your exam…');
-  try { const t0 = performance.now(), r = await api('/api/exam/resume'); await enter(r, t0) }
+  try {
+    const dev = await checkDevice().catch(() => ({ tier: 'fallback' }));
+    const t0 = performance.now(), r = await api('/api/exam/resume', { protection: dev.tier === 'fallback' ? 'fallback' : 'hardware' });
+    await enter(r, t0);
+  }
   catch (err) {
     console.error(err);
     if (!exam && (err.status === 401 || err.status === 409)) { // the exam really is over or gone
