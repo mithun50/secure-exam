@@ -94,7 +94,7 @@ export function widevineTestDrm({ scheme, pssh }) {
   const hw = process.env.WIDEVINE_REQUIRE_HW !== 'false';
   return {
     mode: 'widevine-test', scheme, order: ['widevine'],
-    pssh: pssh.toString('base64'),
+    ...(pssh ? { pssh: pssh.toString('base64') } : {}),
     systems: { widevine: { url: '/api/license/widevine', auth: true, robustness: hw ? 'HW_SECURE_ALL' : '' } }
   };
 }

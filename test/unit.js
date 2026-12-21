@@ -19,5 +19,11 @@ for (const scheme of ['cenc', 'cbcs']) {
   try { b = await encryptSample(many, { key, scheme, iv, nalLen: 4 }); mediaSegment({ data: b.data, subs: b.subs, scheme, iv }) } catch (e) { err = e }
   check(!err && b.downgraded && b.subs.length <= (scheme === 'cenc' ? 40 : 42), `${scheme}: 60 slices encrypt without error (${b?.subs.length} entries, rest left clear)`);
   check(b && b.subs.reduce((s, [c, p]) => s + c + p, 0) === many.length, `${scheme}: subsamples still cover the whole sample`);
+  // many large slices: the clear tail after the last encrypted slice is over 64 KB
+  for (const [count, size] of [[100, 1500], [135, 1200], [122, 1400]]) {
+    const big = join(Array.from({ length: count }, () => nal(5, size)));
+    let c, e2; try { c = await encryptSample(big, { key, scheme, iv, nalLen: 4 }); mediaSegment({ data: c.data, subs: c.subs, scheme, iv }) } catch (e) { e2 = e }
+    check(!e2 && c.subs.reduce((s, [x, y]) => s + x + y, 0) === big.length, `${scheme}: ${count} slices of ${size} bytes (clear tail over 64 KB) encrypt without error`);
+  }
 }
 process.exitCode = failures() ? 1 : 0;

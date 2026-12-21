@@ -12,32 +12,33 @@ function wrap(ctx, text, maxW) {
       if (ctx.measureText(next).width <= maxW) { line = next; continue }
       if (line) out.push(line);
       line = '';
-      let rest = word;
-      while (ctx.measureText(rest).width > maxW) { // split a long word by characters
-        let n = 1; while (n < rest.length && ctx.measureText(rest.slice(0, n + 1)).width <= maxW) n++;
-        out.push(rest.slice(0, n)); rest = rest.slice(n);
+      let rest = Array.from(word); // code points, so emoji and other pairs are never split
+      while (rest.length > 1 && ctx.measureText(rest.join('')).width > maxW) { // split a long word
+        let n = 1; while (n < rest.length && ctx.measureText(rest.slice(0, n + 1).join('')).width <= maxW) n++;
+        out.push(rest.slice(0, n).join('')); rest = rest.slice(n);
       }
-      line = rest;
+      line = rest.join('');
     }
     out.push(line);
   }
   return out;
 }
 
-export function renderQuestion(q, index, total, colors = { bg: '#ffffff', ink: '#111111', acc: '#ff4a1c' }) {
+// maxH: tallest frame allowed (the app lowers it if the device's encoder can't make tall frames).
+export function renderQuestion(q, index, total, { maxH = MAX_H, colors = { bg: '#ffffff', ink: '#111111', acc: '#ff4a1c' } } = {}) {
   const c = document.createElement('canvas'), ctx = c.getContext('2d');
   const font = '"Inter","Instrument Sans",system-ui,sans-serif';
   let scale = 1, L;
-  for (let tries = 0; tries < 8; tries++, scale *= 0.85) {
+  for (let tries = 0; tries < 12; tries++, scale *= 0.85) {
     const pad = 48, qf = Math.round(54 * scale), of = Math.round(46 * scale), lf = Math.round(32 * scale);
     ctx.font = `700 ${qf}px ${font}`; const ql = wrap(ctx, q.text, W - pad * 2);
     ctx.font = `500 ${of}px ${font}`;
     const ol = q.options.map(o => wrap(ctx, o, W - pad * 2 - of * 1.6));
     const h = pad + lf * 2.2 + ql.length * qf * 1.25 + of * 0.8 + ol.reduce((a, l) => a + l.length * of * 1.3 + of * 0.55, 0) + pad;
     L = { pad, qf, of, lf, ql, ol, h: Math.max(400, Math.ceil(h / 16) * 16) };
-    if (L.h <= MAX_H) break;
+    if (L.h <= maxH) break;
   }
-  L.h = Math.min(L.h, MAX_H);
+  if (L.h > maxH) throw new Error(`Question ${index + 1} is too long to show. Shorten its text.`);
   const { pad, qf, of, lf, ql, ol } = L;
   c.width = W; c.height = L.h;
   ctx.fillStyle = colors.bg; ctx.fillRect(0, 0, W, L.h);

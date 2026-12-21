@@ -85,6 +85,23 @@ try {
     await page.fill('#name', 'W2'); await page.click('#startBtn');
     await page.waitForSelector('#error:not([hidden])', { timeout: 20000 });
     check(/hardware protection/.test(await page.textContent('#errMsg')), 'without hardware Widevine the page explains that the device is not supported');
+
+    // The device must receive exactly the key server's PSSH (the one in the video), not one built
+    // in the browser. Stand in for Widevine with ClearKey and record what generateRequest gets.
+    const ctx = await browser.newContext();
+    await ctx.addInitScript(() => {
+      const real = navigator.requestMediaKeySystemAccess.bind(navigator);
+      navigator.requestMediaKeySystemAccess = (ks, cfgs) => real('org.w3.clearkey', cfgs.map(c => ({ ...c, initDataTypes: ['cenc'], videoCapabilities: c.videoCapabilities.map(v => ({ contentType: v.contentType })) })));
+      MediaKeySession.prototype.generateRequest = function (type, data) { window.__init = { type, b64: btoa(String.fromCharCode(...new Uint8Array(data.buffer || data, data.byteOffset || 0, data.byteLength))) }; return Promise.reject(new Error('stub')) };
+    });
+    const p2 = await ctx.newPage();
+    let startJson; p2.on('response', async r => { if (r.url().endsWith('/api/exam/start')) startJson = await r.json() });
+    await p2.goto(srv.base + '/');
+    await p2.fill('#name', 'W3'); await p2.click('#startBtn');
+    await p2.waitForFunction(() => window.__init, null, { timeout: 20000 });
+    const init = await p2.evaluate(() => window.__init);
+    check(init.type === 'cenc' && init.b64 === startJson.drm.pssh, 'the device gets exactly the key server\'s PSSH as its licence request data');
+    await ctx.close();
   } finally { await browser.close() }
 } finally { srv.stop(); fake.close() }
 

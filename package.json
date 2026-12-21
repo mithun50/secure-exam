@@ -6,8 +6,10 @@
     "start": "node server.js",
     "start:widevine-test": "DRM_MODE=widevine-test node server.js",
     "build:standalone": "scripts/build-standalone.sh",
-    "test": "node test/unit.js && node test/api.js && node test/e2e.js cenc && node test/e2e.js cbcs && node test/widevine.js",
+    "test": "node test/unit.js && node test/api.js && node test/e2e.js cenc && node test/e2e.js cbcs && node test/resilience.js && node test/widevine.js",
     "test:live": "LIVE=1 node test/widevine.js"
   },
-  "engines": { "node": ">=18" }
+  "engines": {
+    "node": ">=18"
+  }
 }

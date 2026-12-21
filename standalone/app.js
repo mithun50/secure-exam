@@ -1,11 +1,12 @@
 // app.js — exam flow: start or resume → one licence → show questions one at a time, preloading the rest.
 import { buildProtectedVideo, probeEncoder } from './secure-video.js';
-import { SecurePlayer, psshBoxes, hex2b } from './eme.js';
+import { SecurePlayer, psshBoxes, hex2b, chooseKeySystem } from './eme.js';
 import { renderQuestion } from './render.js';
 
 const $ = id => document.getElementById(id);
 const sleep = ms => new Promise(r => setTimeout(r, ms));
-const STORE_KEY = 'secure-exam-token';
+const STORE_KEY = 'secure-exam-token', ANSWERS_KEY = 'secure-exam-unsaved';
+const API_TIMEOUT_MS = 15_000;
 const DRM_NAMES = { widevine: 'Widevine', playready: 'PlayReady', clearkey: 'ClearKey (test only)' };
 const BANNERS = {
   clearkey: 'Test mode (ClearKey): questions are encrypted, but screenshots are not blocked.',
@@ -13,21 +14,30 @@ const BANNERS = {
 };
 
 const video = $('qv');
-let config = { codeRequired: false };
+let config = null;
 let exam = null, token = null, kid = null, key = null, pssh = null;
 let cur = -1, target = 0, forceShow = false, navRun = null, busy = false;
 let built = [], answers = {}, lastSeq = 0;
 const pending = new Set();
-let deadline = 0, timerId = null, finishing = false, finished = false;
+let deadline = 0, timerId = null, syncId = null, finishing = false, finished = false, timeUp = false, entering = false;
 
 const player = new SecurePlayer(video, {
   authHeader: () => token ? { Authorization: 'Bearer ' + token } : {},
   onProblem: msg => stageError(msg)
 });
 
-// ---------- storage (lets a reload reopen the same exam) ----------
-function store(t) { try { t ? localStorage.setItem(STORE_KEY, t) : localStorage.removeItem(STORE_KEY) } catch { } }
+// ---------- storage: the token (to reopen after a reload) and answers not yet saved ----------
+function store(t) { try { t ? localStorage.setItem(STORE_KEY, t) : (localStorage.removeItem(STORE_KEY), localStorage.removeItem(ANSWERS_KEY)) } catch { } }
 function stored() { try { return localStorage.getItem(STORE_KEY) } catch { return null } }
+function storeUnsaved() {
+  try {
+    const u = Object.fromEntries(Object.entries(answers).filter(([, a]) => !a.saved).map(([id, a]) => [id, { choice: a.choice, seq: a.seq }]));
+    Object.keys(u).length ? localStorage.setItem(ANSWERS_KEY, JSON.stringify({ token, answers: u })) : localStorage.removeItem(ANSWERS_KEY);
+  } catch { }
+}
+function storedUnsaved() {
+  try { const v = JSON.parse(localStorage.getItem(ANSWERS_KEY) || 'null'); return v && v.token === token ? v.answers : {} } catch { return {} }
+}
 
 // ---------- timing log ----------
 const times = [];
@@ -43,12 +53,28 @@ async function api(path, body, method = 'POST') {
   try {
     r = await fetch(path, {
       method, headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: 'Bearer ' + token } : {}) },
-      body: method === 'GET' ? undefined : JSON.stringify(body || {})
+      body: method === 'GET' ? undefined : JSON.stringify(body || {}),
+      signal: AbortSignal.timeout ? AbortSignal.timeout(API_TIMEOUT_MS) : undefined
     });
-  } catch { const e = new Error('No connection to the exam server.'); e.status = 0; throw e }
+  } catch (err) {
+    const e = new Error(err.name === 'TimeoutError' ? 'The exam server did not answer in time.' : 'No connection to the exam server.');
+    e.status = 0; throw e;
+  }
   const j = await r.json().catch(() => ({}));
   if (!r.ok) { const e = new Error(j.error || `Server error ${r.status}`); e.status = r.status; throw e }
   return j;
+}
+
+// ---------- device check: run BEFORE starting, so an access code isn't used up on a device that can't run the exam ----------
+let deviceOk = null;
+function checkDevice() {
+  return deviceOk ||= (async () => {
+    if (!window.isSecureContext) throw new Error('This exam needs a secure (HTTPS) connection.');
+    if (!navigator.requestMediaKeySystemAccess) { const e = new Error('This browser has no protected-video support.'); e.code = 'NO_DRM'; throw e }
+    const probe = await probeEncoder(960, 720);
+    if (config?.drm) await chooseKeySystem(config.drm, probe.codec);
+    return probe;
+  })().catch(err => { deviceOk = null; throw err });
 }
 
 // ---------- build one question (render → encode → encrypt) ----------
@@ -56,13 +82,20 @@ function build(i) {
   if (built[i]) return built[i];
   const q = exam.questions[i];
   const p = (async () => {
-    const t0 = performance.now();
-    const canvas = renderQuestion(q, i, exam.questions.length);
-    const t1 = performance.now();
-    const seg = await buildProtectedVideo(canvas, { kid, key, scheme: exam.drm.scheme, pssh });
-    seg.ms.render = t1 - t0;
-    logTime(`Q${i + 1} draw + encode + encrypt`, seg.ms.render + seg.ms.encode + seg.ms.encrypt);
-    return seg;
+    // If the device's encoder can't make a tall frame, lay the question out smaller.
+    for (const maxH of [2160, 1920, 1080]) {
+      const t0 = performance.now();
+      const canvas = renderQuestion(q, i, exam.questions.length, { maxH });
+      const t1 = performance.now();
+      try {
+        const seg = await buildProtectedVideo(canvas, { kid, key, scheme: exam.drm.scheme, pssh });
+        seg.ms.render = t1 - t0;
+        logTime(`Q${i + 1} draw + encode + encrypt`, seg.ms.render + seg.ms.encode + seg.ms.encrypt);
+        return seg;
+      } catch (err) {
+        if (!/cannot encode/.test(err.message) || canvas.height <= 1080) throw err;
+      }
+    }
   })();
   built[i] = p;
   p.catch(() => { if (built[i] === p) built[i] = null }); // a failed build can be retried
@@ -73,7 +106,6 @@ async function preloadAll() {
   for (let i = 0; i < exam.questions.length; i++) {
     try { await build(i) } catch (err) { console.error(`Preparing question ${i + 1} failed`, err) }
   }
-  if (built.every(Boolean)) key = null; // every question is encrypted: drop the raw key
 }
 
 // ---------- navigation: one swap at a time, latest request wins ----------
@@ -121,7 +153,7 @@ function setBusy(v) { busy = v; $('stage').setAttribute('aria-busy', v); updateN
 function updateNav() {
   if (!exam) return;
   const last = exam.questions.length - 1;
-  $('prev').disabled = busy || cur <= 0;
+  $('prev').disabled = busy || cur <= 0 || finishing;
   $('next').disabled = busy || cur < 0 || finishing;
   $('next').textContent = cur === last ? 'Finish exam' : 'Next question';
 }
@@ -134,41 +166,47 @@ $('stageRetry').onclick = () => { $('stageErr').hidden = true; go(cur < 0 ? targ
 $('prev').onclick = () => cur > 0 && go(cur - 1);
 $('next').onclick = () => cur === exam.questions.length - 1 ? openConfirm() : go(cur + 1);
 
-// ---------- answers: latest choice wins, retried, never lost at submit ----------
+// ---------- answers: latest choice wins, kept on the device until saved, resent until saved ----------
 $('opts').addEventListener('click', e => {
   const b = e.target.closest('button'); if (!b || cur < 0 || finishing || finished) return;
   const q = exam.questions[cur], k = +b.dataset.k;
   lastSeq = Math.max(Date.now(), lastSeq + 1);
   answers[q.id] = { choice: k, seq: lastSeq };
+  storeUnsaved();
   for (const x of $('opts').children) x.setAttribute('aria-pressed', x === b);
   save(q.id);
 });
 
 function save(qid) {
   const a = answers[qid];
+  if (a.saving) return;
+  a.saving = true;
   const p = (async () => {
     for (let attempt = 0; attempt < 4; attempt++) {
-      if (answers[qid] !== a || finishing) return; // superseded, or submit will carry it
-      try { await api('/api/answer', { questionId: qid, choice: a.choice, seq: a.seq }); a.saved = true; return }
-      catch (err) { if (err.status === 400 || err.status === 403 || err.status === 401) break; await sleep(500 * 2 ** attempt) }
+      if (answers[qid] !== a || finishing || finished) return; // superseded, or submit carries it
+      try { await api('/api/answer', { questionId: qid, choice: a.choice, seq: a.seq }); a.saved = true; storeUnsaved(); return }
+      catch (err) { if ([400, 401, 403].includes(err.status)) break; await sleep(500 * 2 ** attempt) }
     }
   })();
   pending.add(p);
-  p.finally(() => { pending.delete(p); showSaveState() });
+  p.finally(() => { a.saving = false; pending.delete(p); showSaveState() });
   showSaveState();
 }
+const resendUnsaved = () => { if (exam && !finishing && !finished) for (const [id, a] of Object.entries(answers)) if (!a.saved) save(id) };
+addEventListener('online', resendUnsaved);
+setInterval(resendUnsaved, 20_000);
 
 function showSaveState() {
   const el = $('saveMsg');
   const unsaved = Object.values(answers).filter(a => !a.saved).length;
   el.classList.toggle('bad', !pending.size && unsaved > 0);
   el.textContent = pending.size ? 'Saving…'
-    : unsaved ? `${unsaved} answer${unsaved > 1 ? 's' : ''} not saved yet. They will be sent when you submit.`
+    : unsaved ? `${unsaved} answer${unsaved > 1 ? 's' : ''} not saved yet. They are kept on this device and will be sent when the connection returns, or when you submit.`
       : Object.keys(answers).length ? 'All answers saved.' : '';
 }
 
 // ---------- submit ----------
-function openConfirm(timeUp = false) {
+function openConfirm() {
   const n = exam.questions.length, answered = exam.questions.filter(q => answers[q.id]).length;
   $('confirmTitle').textContent = timeUp ? 'Time is up' : 'Submit your exam?';
   $('confirmMsg').textContent = timeUp ? 'Your answers are being sent.'
@@ -178,24 +216,24 @@ function openConfirm(timeUp = false) {
   $('confirm').hidden = false;
   $('confirmYes').focus();
 }
-$('confirmNo').onclick = () => { $('confirm').hidden = true; $('next').focus() };
-$('confirmYes').onclick = () => submit(false);
+$('confirmNo').onclick = () => { if (finishing) return; $('confirm').hidden = true; $('next').focus() };
+$('confirmYes').onclick = () => submit();
 
-async function submit(auto) {
+async function submit() {
   if (finishing || finished) return;
   finishing = true; updateNav();
-  $('confirmYes').disabled = true;
-  if (auto) openConfirm(true);
+  $('confirmYes').disabled = true; $('confirmNo').hidden = true;
+  if (timeUp) openConfirm();
   try {
     await Promise.race([Promise.allSettled([...pending]), sleep(5000)]);
     const all = Object.fromEntries(Object.entries(answers).map(([id, a]) => [id, { choice: a.choice, seq: a.seq }]));
     let r, lastErr;
     for (let attempt = 0; attempt < 4 && !r; attempt++) {
-      try { r = await api('/api/exam/finish', { answers: all, auto }) }
+      try { r = await api('/api/exam/finish', { answers: all, auto: timeUp }) }
       catch (err) { lastErr = err; if (err.status === 401) break; await sleep(800 * 2 ** attempt) }
     }
     if (!r) throw lastErr;
-    finished = true; clearInterval(timerId); store(null);
+    finished = true; clearInterval(timerId); clearInterval(syncId); store(null);
     await player.close();
     video.removeAttribute('src'); video.load();
     $('confirm').hidden = true;
@@ -205,41 +243,55 @@ async function submit(auto) {
   } catch (err) {
     finishing = false; updateNav();
     $('confirm').hidden = false;
-    $('confirmNo').hidden = auto;
+    $('confirmNo').hidden = timeUp;
     $('confirmErr').textContent = `Could not submit: ${err.message} Check your connection, then press Submit again.`;
   } finally { $('confirmYes').disabled = false }
 }
 
-// ---------- timer (relative to this device's clock, so clock differences don't matter) ----------
-function startTimer(remainingMs) {
-  deadline = Date.now() + remainingMs;
+// ---------- timer: counts the server's time remaining, re-checked with the server ----------
+function setDeadline(remainingMs, receivedAt) { deadline = receivedAt + remainingMs }
+function startTimer() {
   const tick = () => {
-    const left = Math.max(0, deadline - Date.now());
+    const left = Math.max(0, deadline - performance.now());
     $('timer').textContent = `${Math.floor(left / 60000)}:${String(Math.floor(left / 1000) % 60).padStart(2, '0')} left`;
-    if (!left && !finishing && !finished) { clearInterval(timerId); submit(true) }
+    if (!left && !finishing && !finished && !timeUp) { timeUp = true; clearInterval(timerId); submit() }
   };
   clearInterval(timerId); tick(); timerId = setInterval(tick, 1000);
+  // performance.now() can stop while a device sleeps: re-sync with the server now and then.
+  const sync = async () => {
+    if (!exam || finished) return;
+    try { const t0 = performance.now(), r = await api('/api/exam/status'); setDeadline(r.remainingMs, t0); tick() } catch { }
+  };
+  clearInterval(syncId); syncId = setInterval(sync, 60_000);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) sync() });
 }
 
 // ---------- start / resume ----------
-async function enter(payload, T = performance.now()) {
+async function enter(payload, receivedAt, T = performance.now()) {
   exam = payload;
-  answers = Object.fromEntries(Object.entries(payload.answers || {}).map(([id, c]) => [id, { choice: c, seq: 0, saved: true }]));
+  built = []; cur = -1; target = 0; forceShow = false;
+  answers = Object.fromEntries(Object.entries(payload.answers || {}).map(([id, a]) => [id, { choice: a.choice, seq: a.seq || 0, saved: true }]));
+  for (const [id, a] of Object.entries(storedUnsaved())) // answers kept on this device win if newer
+    if (exam.questions.some(q => q.id === id) && (!answers[id] || a.seq > answers[id].seq)) answers[id] = { choice: a.choice, seq: a.seq };
+  lastSeq = Math.max(0, ...Object.values(answers).map(a => a.seq));
   kid = hex2b(payload.kid); key = hex2b(payload.key);
   pssh = payload.drm.pssh ? [Uint8Array.from(atob(payload.drm.pssh), c => c.charCodeAt(0))] : psshBoxes(payload.drm, [payload.kid]);
+  setDeadline(payload.remainingMs, receivedAt);
   $('who').textContent = `${exam.candidate} · ${exam.sessionId.slice(0, 8).toUpperCase()}`;
   const banner = BANNERS[payload.drm.mode];
   $('devBanner').hidden = !banner; $('devBanner').textContent = banner || '';
   setStatus('Preparing secure exam…');
-  const probe = await probeEncoder(960, 720);
+  const probe = await checkDevice();
   // Licence and first question in parallel.
   const [lic] = await Promise.all([
-    player.open(payload.drm, [payload.kid], probe.codec).then(r => { logTime(`Licence (${r.system})`, r.ms); return r }),
+    player.open(payload.drm, [payload.kid], probe.codec, pssh).then(r => { logTime(`Licence (${r.system})`, r.ms); return r }),
     build(0)
   ]);
   $('drmName').textContent = DRM_NAMES[lic.system] || lic.system;
   setView('exam');
-  startTimer(payload.remainingMs);
+  if (document.hidden || !document.hasFocus()) setHidden(true);
+  startTimer();
+  resendUnsaved();
   preloadAll();
   await go(0);
   logTime('Total until first question', performance.now() - T);
@@ -247,23 +299,26 @@ async function enter(payload, T = performance.now()) {
 
 async function start(e) {
   e.preventDefault();
+  if (entering || exam) return;
   $('startErr').textContent = '';
-  if (!window.isSecureContext) return fail(new Error('This exam needs a secure (HTTPS) connection.'));
   const body = config.codeRequired ? { code: $('code').value.trim() } : { name: $('name').value.trim() };
   if (!body.code && !body.name) { (config.codeRequired ? $('code') : $('name')).focus(); return }
-  $('startBtn').disabled = true;
-  setView('loading'); setStatus('Starting…');
+  entering = true; $('startBtn').disabled = true;
+  setView('loading'); setStatus('Checking this device…');
   const T = performance.now();
   try {
+    await checkDevice(); // before the access code is used up
+    setStatus('Starting…');
+    const t0 = performance.now();
     const r = await api('/api/exam/start', body);
     token = r.token; store(token);
     logTime('Start exam (server)', performance.now() - T);
-    await enter(r, T);
+    await enter(r, t0, T);
   } catch (err) {
     console.error(err);
     if (!exam && [400, 403, 409, 429].includes(err.status)) { setView('intro'); $('startErr').textContent = err.message }
     else fail(err);
-  } finally { $('startBtn').disabled = false }
+  } finally { entering = false; $('startBtn').disabled = false }
 }
 
 function fail(err) {
@@ -301,21 +356,25 @@ $('startForm').addEventListener('submit', start);
 $('showTimes').addEventListener('change', e => { $('timesBox').hidden = !e.target.checked });
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => { });
 
-// ---------- boot: read settings, reopen an exam after a reload ----------
+// ---------- boot: read settings, reopen an exam after a reload, else show the start form ----------
 (async () => {
-  try { config = await api('/api/config', null, 'GET') } catch { }
+  setView('loading'); setStatus('Loading…');
+  try { config = await api('/api/config', null, 'GET') }
+  catch (err) { return fail(new Error(`${err.message} Check your connection and try again.`)) }
   $('nameLabel').hidden = $('name').hidden = config.codeRequired;
   $('name').required = !config.codeRequired;
   $('codeLabel').hidden = $('code').hidden = !config.codeRequired;
   $('code').required = config.codeRequired;
   const saved = stored();
-  if (!saved) return;
-  token = saved;
-  setView('loading'); setStatus('Reopening your exam…');
-  try { await enter(await api('/api/exam/resume')) }
+  if (!saved) return setView('intro');
+  token = saved; entering = true;
+  setStatus('Reopening your exam…');
+  try { const t0 = performance.now(), r = await api('/api/exam/resume'); await enter(r, t0) }
   catch (err) {
-    if (exam) return fail(err);
-    store(null); token = null; setView('intro');
-    if (err.status === 409) $('startErr').textContent = err.message;
-  }
+    console.error(err);
+    if (!exam && (err.status === 401 || err.status === 409)) { // the exam really is over or gone
+      store(null); token = null; setView('intro');
+      if (err.status === 409) $('startErr').textContent = err.message;
+    } else fail(err); // network or server trouble: keep the token, offer "Try again"
+  } finally { entering = false }
 })();

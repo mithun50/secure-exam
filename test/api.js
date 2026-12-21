@@ -38,8 +38,12 @@ const answerOf = id => EXAM.questions.find(q => q.id === id).answer;
     const q0 = s.json.questions[0].id;
     await call('/api/answer', { token: t, body: { questionId: q0, choice: 2, seq: 200 } });
     await call('/api/answer', { token: t, body: { questionId: q0, choice: 1, seq: 100 } }); // older, arrives late
+    const stale = await call('/api/answer', { token: t, body: { questionId: q0, choice: 0, seq: 150 } });
+    check(stale.json.stale === true, 'an outdated answer is reported as stale');
     const res = await call('/api/exam/resume', { token: t });
-    check(res.status === 200 && res.json.answers[q0] === 2, 'an older answer arriving late does not overwrite a newer one');
+    check(res.status === 200 && res.json.answers[q0].choice === 2 && res.json.answers[q0].seq === 200, 'an older answer arriving late does not overwrite a newer one (resume returns choice and seq)');
+    const st = await call('/api/exam/status', { token: t });
+    check(st.status === 200 && st.json.remainingMs > 0 && st.json.finished === false, 'status returns the time remaining');
     check((await call('/api/answer', { token: t, body: { questionId: 'nope', choice: 0 } })).status === 400, 'answer to a question not in the exam is refused');
     check((await call('/api/answer', { token: t, body: { questionId: q0, choice: 9 } })).status === 400, 'out-of-range choice is refused');
 
@@ -55,9 +59,27 @@ const answerOf = id => EXAM.questions.find(q => q.id === id).answer;
     const results = readFileSync(path.join(srv.dir, 'results.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
     check(results.length === 1 && results[0].candidate === 'Asha' && typeof results[0].score === 'number', 'result (with score) is recorded on the server');
 
-    // static files: no path traversal
+    // static files: no path traversal, odd paths are 4xx not 500
     const trav = await fetch(srv.base + '/..%2fserver.js');
     check(trav.status === 403 || trav.status === 404, 'path traversal is blocked');
+    check((await fetch(srv.base + '/index.html%00')).status === 400 && (await fetch(srv.base + '/index.html/x')).status === 404 && !/Error/.test(srv.log()), 'null bytes and paths under files give 4xx without errors in the log');
+  } finally { srv.stop() }
+}
+
+// ---- results file must be writable ----
+{
+  let refused = false;
+  try { const srv = await startServer({ RESULTS_FILE: '/nonexistent-dir/results.jsonl' }); srv.stop() } catch { refused = true }
+  check(refused, 'the server refuses to start if results cannot be written');
+}
+
+// ---- TRUST_PROXY: each forwarded client has its own start limit ----
+{
+  const srv = await startServer({ STARTS_PER_MIN: '2', TRUST_PROXY: '1' });
+  try {
+    const start = ip => fetch(srv.base + '/api/exam/start', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': `9.9.9.9, ${ip}` }, body: '{"name":"P"}' }).then(r => r.status);
+    const a = [await start('1.1.1.1'), await start('1.1.1.1'), await start('1.1.1.1')], b = await start('2.2.2.2');
+    check(a.join() === '200,200,429' && b === 200, `behind a proxy, the limit is per forwarded client (${a.join()}, other client ${b})`);
   } finally { srv.stop() }
 }
 
@@ -79,13 +101,19 @@ const answerOf = id => EXAM.questions.find(q => q.id === id).answer;
 {
   const file = path.join(ROOT, 'test', '.candidates.test.json');
   writeFileSync(file, JSON.stringify([{ code: 'ABC123', name: 'Ravi' }]));
-  const srv = await startServer({ CANDIDATES_FILE: file });
+  const srv = await startServer({ CANDIDATES_FILE: file, ADMIN_TOKEN: 'admin-secret' });
   try {
     check((await srv.call('/api/config', { method: 'GET' })).json.codeRequired === true, 'config asks for a code when a candidate list exists');
     check((await srv.call('/api/exam/start', { body: { code: 'WRONG' } })).status === 403, 'wrong code is refused');
-    const ok = await srv.call('/api/exam/start', { body: { code: 'ABC123', name: 'Someone else' } });
-    check(ok.status === 200 && ok.json.candidate === 'Ravi', 'valid code starts the exam under the listed name');
+    const ok = await srv.call('/api/exam/start', { body: { code: ' abc123 ', name: 'Someone else' } });
+    check(ok.status === 200 && ok.json.candidate === 'Ravi', 'valid code (any letter case) starts the exam under the listed name');
     check((await srv.call('/api/exam/start', { body: { code: 'ABC123' } })).status === 409, 'a code cannot start a second exam');
+    check((await srv.call('/api/admin/reset-code', { token: 'wrong', body: { code: 'ABC123' } })).status === 403, 'code reset needs the admin token');
+    check((await srv.call('/api/admin/reset-code', { token: 'admin-secret', body: { code: 'abc123' } })).status === 200, 'admin can reset a code');
+    check((await srv.call('/api/exam/resume', { token: ok.json.token })).status === 401, 'the reset code\'s old exam is closed');
+    check((await srv.call('/api/exam/start', { body: { code: 'ABC123' } })).status === 200, 'after a reset the code can start again');
+    const lines = readFileSync(path.join(srv.dir, 'results.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
+    check(lines.some(l => l.closedBy === 'admin-reset'), 'the closed exam is recorded in the results');
   } finally { srv.stop() }
 }
 

@@ -29,10 +29,14 @@ npm test                                # all tests (browser tests need Playwrig
 | `SCHEME` | `cenc` (default), `cbcs` | `cbcs` also suits Apple FairPlay later |
 | `EXAM_MINUTES` | `30` | Time limit, enforced by the server |
 | `SHOW_SCORE` | `false` (default), `true` | Show the score on submit. Off by default: a score per attempt lets anyone work out the answers by trial |
-| `data/candidates.json` | `[{"code":"ABC123","name":"Asha"}]` | Optional. When present, candidates start with an access code, and each code starts only one exam |
+| `data/candidates.json` | `[{"code":"ABC123","name":"Asha"}]` | Optional. When present, candidates start with an access code (any letter case), and each code starts only one exam |
+| `ADMIN_TOKEN` | any secret | Enables `POST /api/admin/reset-code` with `{"code":"ABC123"}` and header `Authorization: Bearer <ADMIN_TOKEN>`, to let a candidate start again (their unfinished exam is closed and recorded) |
+| `TRUST_PROXY` | `1` | Set when a reverse proxy or tunnel (nginx, serveo) is in front, so the start rate limit is per candidate, not per proxy |
+| `STARTS_PER_MIN` | `60` | Exam starts allowed per client address per minute |
 | `PORT` | `8080` | |
 
-Results (with scores) are written to `data/results.jsonl` on the server.
+Results (with scores) are written to `data/results.jsonl` on the server. The server won't start if it
+can't write there, and a submit only succeeds once the result is on disk.
 
 ## DRM modes
 
@@ -45,7 +49,7 @@ Results (with scores) are written to `data/results.jsonl` on the server.
 ### Try the black screenshot for free (`widevine-test`)
 
 ```bash
-DRM_MODE=widevine-test node server.js
+DRM_MODE=widevine-test TRUST_PROXY=1 node server.js
 ssh -R 80:localhost:8080 serveo.net     # gives an https link (DRM needs HTTPS)
 ```
 
@@ -112,10 +116,14 @@ on the page to see the numbers on your own devices.
 - **One question at a time:** navigation is serialised, so the video always matches the
   question number and answer buttons; fast clicks can't skip or submit by accident.
 - **Answers are never lost:** each answer is saved with a sequence number (the newest wins,
-  even if requests arrive out of order), retried on failure, and sent again with "Submit".
+  even if requests arrive out of order). An answer that can't be saved is kept on the device
+  (it survives a reload), resent when the connection returns, and sent again with "Submit".
 - **Submit asks for confirmation**, shows how many questions are answered, can be retried,
   and happens automatically when time runs out.
 - **Reload or crash:** the exam reopens on the same device with its answers and remaining time.
+  If the server can't be reached at that moment, the page offers "Try again" and keeps the exam.
+- **Device check first:** the browser checks it can encode and play protected video before the
+  exam starts, so an access code isn't used up on a device that can't run the exam.
 - **The timer** counts the time remaining from the server, so a wrong device clock doesn't matter.
 - **Errors are shown,** with a "Try again" button, instead of a blank question or an endless spinner
   (licence, key and decoder errors, and timeouts on every network call).
@@ -139,7 +147,8 @@ on the page to see the numbers on your own devices.
 | `node test/unit.js` | Encryption subsamples, including encoders that make many slices |
 | `node test/api.js` | Access codes, no score leak, validation, answer ordering, licence gate, results file |
 | `node test/e2e.js cenc` / `cbcs` | Full exam in headless Chromium: the question **on screen** matches its label, fast clicks, reload, submit; ffmpeg decrypts the browser-made file to the reference image and fails with a wrong key |
-| `node test/widevine.js` | Widevine test mode against local fakes of Google's servers |
+| `node test/resilience.js` | Network loss on reload, unsaved answers surviving a reload, unsupported devices not using up a code, slow boot |
+| `node test/widevine.js` | Widevine test mode against local fakes of Google's servers, and that the device gets the key server's PSSH |
 | `LIVE=1 node test/widevine.js` | Also calls Google's real test key server and licence proxy |
 
 ## Files

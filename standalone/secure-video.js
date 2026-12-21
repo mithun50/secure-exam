@@ -87,9 +87,10 @@ function subsamples(data, nalLen, scheme) {
   const subs = [], ranges = []; let clear = 0, downgraded = false;
   const push = (c, p) => { while (c > 0xffff) { subs.push([0xffff, 0]); c -= 0xffff } subs.push([c, p]) };
   for (const { start, end, prot } of nals) {
-    // entries this slice needs, keeping one free for clear bytes after the last slice
+    // entries this slice needs, plus enough for everything after it if all of that stays clear
     const need = 1 + Math.floor((clear + end - start - prot) / 0xffff);
-    if (prot && subs.length + need <= MAX_SUBS[scheme] - 1) {
+    const tail = Math.ceil((data.length - end) / 0xffff);
+    if (prot && subs.length + need + tail <= MAX_SUBS[scheme]) {
       clear += end - start - prot;
       push(clear, prot); ranges.push([end - prot, end]); clear = 0;
     } else { if (prot) downgraded = true; clear += end - start }

@@ -10,6 +10,10 @@
 //                      returned per attempt lets anyone work out the answers by trial)
 //   data/candidates.json  (or CANDIDATES_FILE) optional list of {"code","name"}: when present, an access code is
 //                      required to start and each code can start only one exam
+//   ADMIN_TOKEN=...    enables POST /api/admin/reset-code {code} (header "Authorization: Bearer <ADMIN_TOKEN>")
+//                      to let a candidate start again, e.g. after a device problem
+//   TRUST_PROXY=1      behind a reverse proxy or tunnel: take the client address for the start
+//                      rate limit from the last X-Forwarded-For entry
 import http from 'node:http';
 import { readFile, appendFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
@@ -30,17 +34,21 @@ const RESULTS = process.env.RESULTS_FILE || path.join(ROOT, 'data/results.jsonl'
 const GRACE_MS = 30_000;          // answers sent with "finish" just after time-up still count
 const KEEP_MS = 10 * 60_000;      // forget sessions this long after they end
 const MAX_SESSIONS = +process.env.MAX_SESSIONS || 10_000;
-const STARTS_PER_MIN = +process.env.STARTS_PER_MIN || 20; // per IP
+const STARTS_PER_MIN = +process.env.STARTS_PER_MIN || 60; // per client address
+const TRUST_PROXY = process.env.TRUST_PROXY === '1';
+const ADMIN_TOKEN = process.env.ADMIN_TOKEN || '';
 const MAX_BODY = 100_000;
 
 if (!['clearkey', 'axinom', 'widevine-test'].includes(MODE)) throw new Error('DRM_MODE must be clearkey, axinom or widevine-test');
 if (!['cenc', 'cbcs'].includes(SCHEME)) throw new Error('SCHEME must be cenc or cbcs');
 if (MODE === 'axinom') checkAxinomConfig(); // fail at startup, not per candidate
+await appendFile(process.env.RESULTS_FILE || path.join(ROOT, 'data/results.jsonl'), ''); // fail at startup if results can't be written
 
 const EXAM = JSON.parse(await readFile(path.join(ROOT, 'data/exam.json'), 'utf8'));
 const CODES_FILE = process.env.CANDIDATES_FILE || path.join(ROOT, 'data/candidates.json');
-const CODES = existsSync(CODES_FILE) ? new Map(JSON.parse(await readFile(CODES_FILE, 'utf8')).map(c => [String(c.code), String(c.name)])) : null;
-const usedCodes = new Set();
+const normCode = c => String(c).trim().toUpperCase(); // codes are case-insensitive
+const CODES = existsSync(CODES_FILE) ? new Map(JSON.parse(await readFile(CODES_FILE, 'utf8')).map(c => [normCode(c.code), String(c.name)])) : null;
+const usedCodes = new Map(); // code -> session id ('' while the session is being created)
 const sessions = new Map(); // in memory: use Redis or your database in production
 
 const hex = b => b.toString('hex');
@@ -57,12 +65,14 @@ function auth(req) {
   return s && timingSafeEqual(sha(m[2]), s.secretHash) ? s : null;
 }
 
+// The DRM setup the browser needs. Without a session (in /api/config) it lets the device
+// check it can play the exam BEFORE an access code is used up.
 function drmConfig(s) {
   if (MODE === 'clearkey') return {
     mode: 'clearkey', scheme: SCHEME, order: ['clearkey'],
     systems: { clearkey: { url: '/api/license/clearkey', auth: true } }
   };
-  if (MODE === 'widevine-test') return widevineTestDrm({ scheme: SCHEME, pssh: s.pssh });
+  if (MODE === 'widevine-test') return widevineTestDrm({ scheme: SCHEME, pssh: s?.pssh });
   return axinomDrm({ scheme: SCHEME });
 }
 
@@ -73,50 +83,86 @@ const payload = (s, token) => ({
   remainingMs: Math.max(0, s.expiresAt - Date.now()),
   kid: hex(s.kid), key: hex(s.key),
   questions: s.questions.map(q => ({ id: q.id, text: q.text, options: q.options })),
-  answers: Object.fromEntries(Object.entries(s.answers).map(([k, v]) => [k, v.choice])),
+  answers: s.answers, // { questionId: { choice, seq } }
   drm: drmConfig(s)
 });
 
-const startLog = new Map(); // ip -> recent start times
-function rateLimited(ip) {
-  const now = Date.now(), t = (startLog.get(ip) || []).filter(x => now - x < 60_000);
-  t.push(now); startLog.set(ip, t);
-  return t.length > STARTS_PER_MIN;
+// Client address for the rate limit. Behind a proxy every request comes from the proxy, so with
+// TRUST_PROXY=1 use the address the proxy appended (the LAST X-Forwarded-For entry: earlier
+// entries can be forged by the client).
+function clientAddress(req) {
+  const xff = TRUST_PROXY && req.headers['x-forwarded-for'];
+  return xff ? xff.split(',').at(-1).trim() : req.socket.remoteAddress;
+}
+const startLog = new Map(); // address -> times of accepted starts in the last minute
+function rateLimited(addr) {
+  const now = Date.now(), t = (startLog.get(addr) || []).filter(x => now - x < 60_000);
+  if (t.length >= STARTS_PER_MIN) { startLog.set(addr, t); return true } // refused tries don't count
+  t.push(now); startLog.set(addr, t);
+  return false;
 }
 
-function finish(s, extra) {
+// Ends the exam and writes the result. Resolves only once the result is on disk; if writing
+// fails it throws, the client retries, and the session is kept until it succeeds.
+async function finish(s, extra) {
   if (!s.finished) {
     s.finished = true; s.finishedAt = Date.now();
     const score = s.questions.filter(q => s.answers[q.id]?.choice === q.answer).length;
     s.result = { score, total: s.questions.length, answered: Object.keys(s.answers).length };
-    const line = { at: new Date().toISOString(), session: s.id, candidate: s.candidate, code: s.code || null, ...s.result, timedOut: Date.now() >= s.expiresAt, ...extra };
-    appendFile(RESULTS, JSON.stringify(line) + '\n').catch(e => console.error('Could not save result', e));
+    s.resultLine = { at: new Date().toISOString(), session: s.id, candidate: s.candidate, code: s.code || null, ...s.result, timedOut: Date.now() >= s.expiresAt, ...extra };
+  }
+  if (!s.resultSaved) {
+    s.resultWrite ||= appendFile(RESULTS, JSON.stringify(s.resultLine) + '\n').then(() => { s.resultSaved = true }).finally(() => { s.resultWrite = null });
+    await s.resultWrite;
   }
   return { submitted: true, answered: s.result.answered, total: s.result.total, ...(SHOW_SCORE ? { score: s.result.score } : {}) };
 }
 
+// Returns 'bad', 'saved' or 'stale' (a newer answer for this question is already stored).
 function saveAnswer(s, qid, choice, seq) {
   const q = s.questions.find(x => x.id === qid);
-  if (!q || !Number.isInteger(choice) || choice < 0 || choice >= q.options.length) return false;
+  if (!q || !Number.isInteger(choice) || choice < 0 || choice >= q.options.length) return 'bad';
+  if (!Number.isSafeInteger(seq) || seq < 0) seq = 0;
   const prev = s.answers[qid];
-  if (!prev || !Number.isInteger(seq) || !Number.isInteger(prev.seq) || seq >= prev.seq) s.answers[qid] = { choice, seq };
-  return true;
+  if (prev && seq < prev.seq) return 'stale';
+  s.answers[qid] = { choice, seq };
+  return 'saved';
 }
 
 const routes = {
   'GET /api/config'() {
-    return [200, { codeRequired: !!CODES, mode: MODE }];
+    return [200, { codeRequired: !!CODES, mode: MODE, drm: drmConfig(null) }];
+  },
+
+  // Time left, for the client to keep its countdown right after sleep or a clock change.
+  'POST /api/exam/status'(body, s) {
+    if (!s) return [401, { error: 'Session not found or expired.' }];
+    return [200, { remainingMs: Math.max(0, s.expiresAt - Date.now()), finished: s.finished }];
+  },
+
+  // Lets a candidate start again (their unfinished exam is closed and recorded).
+  async 'POST /api/admin/reset-code'(body, _s, req) {
+    const t = (req.headers.authorization || '').replace(/^Bearer /, '');
+    if (!ADMIN_TOKEN || !timingSafeEqual(sha(t), sha(ADMIN_TOKEN))) return [403, { error: 'Not allowed.' }];
+    if (!CODES) return [404, { error: 'Access codes are not in use.' }];
+    const code = normCode(body.code ?? '');
+    if (!CODES.has(code)) return [404, { error: 'Unknown code.' }];
+    const old = sessions.get(usedCodes.get(code));
+    if (old) { await finish(old, { auto: true, closedBy: 'admin-reset' }); sessions.delete(old.id) }
+    usedCodes.delete(code);
+    return [200, { ok: true }];
   },
 
   async 'POST /api/exam/start'(body, _s, req) {
-    if (rateLimited(req.socket.remoteAddress)) return [429, { error: 'Too many attempts. Wait a minute and try again.' }];
+    if (rateLimited(clientAddress(req))) return [429, { error: 'Too many attempts. Wait a minute and try again.' }];
     if (sessions.size >= MAX_SESSIONS) return [503, { error: 'The exam server is full. Try again shortly.' }];
     let name, code = null;
     if (CODES) {
-      code = typeof body.code === 'string' ? body.code.trim() : '';
+      code = typeof body.code === 'string' ? normCode(body.code) : '';
       if (!CODES.has(code)) return [403, { error: 'That access code is not valid.' }];
-      if (usedCodes.has(code)) return [409, { error: 'That access code has already been used. If your exam was interrupted, reopen it on the same device.' }];
+      if (usedCodes.has(code)) return [409, { error: 'That access code has already been used. If your exam was interrupted, reopen it on the same device, or ask the organiser to reset your code.' }];
       name = CODES.get(code);
+      usedCodes.set(code, ''); // reserve now: the key server call below can take seconds
     } else {
       name = typeof body.name === 'string' ? body.name.trim().slice(0, 80) : '';
       if (!name) return [400, { error: 'Name is required.' }];
@@ -126,7 +172,7 @@ const routes = {
     let keys = { kid: randomBytes(16), key: randomBytes(16), pssh: null };
     if (MODE === 'widevine-test') {
       try { keys = await getContentKey(randomBytes(16), SCHEME) }
-      catch (e) { console.error(e); return [502, { error: 'The Widevine test key server is not answering. Try again shortly.' }] }
+      catch (e) { console.error(e); if (code) usedCodes.delete(code); return [502, { error: 'The Widevine test key server is not answering. Try again shortly.' }] }
     }
     const s = {
       id, secretHash: sha(secret), candidate: name, code,
@@ -136,7 +182,7 @@ const routes = {
     };
     const out = payload(s, `${id}.${secret}`); // built first, so a DRM config error leaks no session
     sessions.set(id, s);
-    if (code) usedCodes.add(code);
+    if (code) usedCodes.set(code, id);
     return [200, out];
   },
 
@@ -180,16 +226,18 @@ const routes = {
 
   'POST /api/answer'(body, s) {
     if (!active(s)) return [403, { error: 'Exam not active.' }];
-    if (!saveAnswer(s, body.questionId, body.choice, body.seq)) return [400, { error: 'Bad answer.' }];
-    return [200, { ok: true }];
+    const r = saveAnswer(s, body.questionId, body.choice, body.seq);
+    if (r === 'bad') return [400, { error: 'Bad answer.' }];
+    return [200, { ok: true, stale: r === 'stale' }];
   },
 
   // The client sends every answer it holds, so nothing in flight is lost.
-  'POST /api/exam/finish'(body, s) {
+  async 'POST /api/exam/finish'(body, s) {
     if (!s) return [401, { error: 'Session not found or expired.' }];
     if (!s.finished && Date.now() < s.expiresAt + GRACE_MS && isObj(body.answers))
       for (const [qid, v] of Object.entries(body.answers)) if (isObj(v)) saveAnswer(s, qid, v.choice, v.seq);
-    return [200, finish(s, { auto: body.auto === true })];
+    try { return [200, await finish(s, { auto: body.auto === true })] }
+    catch (e) { console.error('Could not save result', e); return [500, { error: 'Your answers are safe on the server, but the result could not be recorded yet. Please press Submit again.' }] }
   }
 };
 
@@ -197,8 +245,10 @@ const routes = {
 setInterval(() => {
   const now = Date.now();
   for (const [id, s] of sessions) {
-    if (!s.finished && now >= s.expiresAt + GRACE_MS) finish(s, { auto: true, closedBy: 'server' });
-    if (now > Math.max(s.expiresAt, s.finishedAt || 0) + KEEP_MS) sessions.delete(id);
+    if ((!s.finished && now >= s.expiresAt + GRACE_MS) || (s.finished && !s.resultSaved && !s.resultWrite))
+      finish(s, { auto: true, closedBy: 'server' }).catch(e => console.error('Could not save result', e));
+    // keep a session until its result is on disk
+    if (s.resultSaved && now > Math.max(s.expiresAt, s.finishedAt || 0) + KEEP_MS) sessions.delete(id);
   }
   for (const [ip, t] of startLog) if (!t.some(x => now - x < 60_000)) startLog.delete(ip);
 }, 30_000).unref();
@@ -232,13 +282,15 @@ http.createServer(async (req, res) => {
       const [code, out] = await route(body, auth(req), req);
       return send(res, code, out);
     }
-    const rel = path.normalize(decodeURIComponent(url.pathname === '/' ? '/index.html' : url.pathname));
+    const decoded = decodeURIComponent(url.pathname === '/' ? '/index.html' : url.pathname);
+    if (decoded.includes('\0')) { res.writeHead(400, SECURITY).end(); return }
+    const rel = path.normalize(decoded);
     const file = path.join(PUBLIC, rel);
     if (!file.startsWith(PUBLIC + path.sep)) { res.writeHead(403, SECURITY).end(); return }
     const data = await readFile(file);
     res.writeHead(200, { ...SECURITY, 'Content-Type': TYPES[path.extname(file)] || 'application/octet-stream', 'Cache-Control': 'no-cache' }).end(data);
   } catch (e) {
-    if (e.code === 'ENOENT' || e.code === 'EISDIR') res.writeHead(404, SECURITY).end();
+    if (['ENOENT', 'EISDIR', 'ENOTDIR', 'ENAMETOOLONG'].includes(e.code)) res.writeHead(404, SECURITY).end();
     else if (e instanceof URIError) res.writeHead(400, SECURITY).end();
     else { console.error(e); if (!res.headersSent) res.writeHead(500, SECURITY).end() }
   }

@@ -103,7 +103,9 @@ export class SecurePlayer {
     return h;
   }
 
-  async open(drm, kidsHex, codec) {
+  // initBoxes: the PSSH boxes that are in the video's init segment. The CDM gets exactly
+  // those (e.g. the key server's PSSH in widevine-test mode), so request and content agree.
+  async open(drm, kidsHex, codec, initBoxes = []) {
     if (!window.isSecureContext) throw new Error('DRM needs HTTPS (or localhost).');
     if (!navigator.requestMediaKeySystemAccess) throw new Error('This browser has no Encrypted Media Extensions.');
     const t0 = performance.now();
@@ -137,11 +139,15 @@ export class SecurePlayer {
     session.addEventListener('message', async e => {
       try {
         const type = e.messageType || 'license-request';
-        if (type !== 'license-request' && type !== 'license-renewal') throw new Error(`Unsupported DRM message "${type}".`);
+        let url = cfg.url;
+        if (type === 'individualization-request') {
+          if (!cfg.individualizationUrl) throw new Error('This device needs DRM set-up that the exam server does not offer (individualization). Try another device.');
+          url = cfg.individualizationUrl;
+        } else if (type !== 'license-request' && type !== 'license-renewal') throw new Error(`Unsupported DRM message "${type}".`);
         let body = e.message, headers = {};
         if (name === 'playready') ({ body, headers } = unwrapPlayReady(e.message));
         Object.assign(headers, await this.licenceHeaders(cfg));
-        const r = await fetch(cfg.url, { method: 'POST', headers, body, signal: abortAfter(LICENCE_TIMEOUT_MS) });
+        const r = await fetch(url, { method: 'POST', headers, body, signal: abortAfter(LICENCE_TIMEOUT_MS) });
         if (!r.ok) throw new Error(`Licence server refused (${r.status}): ${(await r.text()).slice(0, 200)}`);
         await session.update(await r.arrayBuffer());
       } catch (err) {
@@ -159,7 +165,7 @@ export class SecurePlayer {
 
     const initData = name === 'clearkey'
       ? new TextEncoder().encode(JSON.stringify({ kids: kids.map(b64url) }))
-      : pssh(name, kids, drm.scheme);
+      : initBoxes.length ? cat(...initBoxes) : pssh(name, kids, drm.scheme);
     await session.generateRequest(name === 'clearkey' ? 'keyids' : 'cenc', initData);
     await Promise.race([ready, timeout(READY_TIMEOUT_MS, 'Timed out waiting for the exam key.')]).catch(err => {
       const { missing } = statusOf();
@@ -197,8 +203,15 @@ export class SecurePlayer {
       if (v.readyState >= 2) ok();
       on('error', () => reject(new Error(`The protected video could not be decoded (${v.error?.code || '?'}).`)));
       on('waitingforkey', () => setTimeout(() => v.readyState < 2 && reject(new Error('The exam key is not available on this device.')), 1500));
-      setTimeout(() => v.error ? reject(new Error(`The protected video could not be decoded (${v.error.code}).`))
-        : v.videoWidth > 0 ? resolve() : reject(new Error('The question did not appear.')), 5000);
+      // Fallback: judge by whether a frame was decoded (readyState >= 2), not by metadata.
+      // A hidden page may pause decoding, so wait until it is visible again before deciding.
+      const judge = () => {
+        if (v.error) return reject(new Error(`The protected video could not be decoded (${v.error.code}).`));
+        if (v.readyState >= 2) return resolve();
+        if (document.hidden) { const vis = () => { if (!document.hidden) { document.removeEventListener('visibilitychange', vis); setTimeout(judge, 2000) } }; document.addEventListener('visibilitychange', vis); cleanup.push(() => document.removeEventListener('visibilitychange', vis)); return }
+        reject(new Error('The question did not appear.'));
+      };
+      setTimeout(judge, 5000);
     });
     v.play().catch(() => { });
     try { await result } finally { cleanup.forEach(f => f()) }

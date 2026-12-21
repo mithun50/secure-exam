@@ -23,15 +23,17 @@
     sessionId: s.id, ...(token ? { token } : {}), candidate: s.candidate, remainingMs: Math.max(0, s.expiresAt - Date.now()),
     kid: hex(s.kid), key: hex(s.key),
     questions: s.qs.map(q => ({ id: q.id, text: q.text, options: q.options })),
-    answers: Object.fromEntries(Object.entries(s.answers).map(([k, v]) => [k, v.choice])),
+    answers: s.answers,
     drm: { mode: 'clearkey', scheme: 'cenc', order: ['clearkey'], systems: { clearkey: { url: '/api/license/clearkey', auth: true } } }
   });
   const save = (s, qid, choice, seq) => {
     const q = s.qs.find(x => x.id === qid); if (!q || !Number.isInteger(choice)) return false;
-    const prev = s.answers[qid]; if (!prev || !Number.isInteger(seq) || seq >= prev.seq) s.answers[qid] = { choice, seq }; return true;
+    if (!Number.isSafeInteger(seq) || seq < 0) seq = 0;
+    const prev = s.answers[qid]; if (!prev || seq >= prev.seq) s.answers[qid] = { choice, seq }; return true;
   };
   const routes = {
-    'GET /api/config': () => json(200, { codeRequired: false, mode: 'clearkey' }),
+    'GET /api/config': () => json(200, { codeRequired: false, mode: 'clearkey', drm: { mode: 'clearkey', scheme: 'cenc', order: ['clearkey'], systems: { clearkey: { url: '/api/license/clearkey', auth: true } } } }),
+    'POST /api/exam/status'(b, s) { return s ? json(200, { remainingMs: Math.max(0, s.expiresAt - Date.now()), finished: s.finished }) : json(401, { error: 'Session not found.' }) },
     'POST /api/exam/start'(b) {
       const name = String(b.name || '').trim().slice(0, 80); if (!name) return json(400, { error: 'Name is required.' });
       const s = { id: hex(rnd(12)), candidate: name, expiresAt: Date.now() + EXAM_MS, answers: {}, finished: false, kid: rnd(16), key: rnd(16), qs: [...EXAM].sort(() => Math.random() - .5) };
@@ -53,7 +55,7 @@
     }
   };
   // Sessions only live in this page, so a reload cannot resume: forget any stored token.
-  try { localStorage.removeItem('secure-exam-token') } catch { }
+  try { localStorage.removeItem('secure-exam-token'); localStorage.removeItem('secure-exam-unsaved') } catch { }
   const realFetch = window.fetch.bind(window);
   window.fetch = async (input, init = {}) => {
     const req = input instanceof Request ? input : null;
