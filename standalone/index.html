@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Secure exam demo</title>
-<meta name="claude:search" content="A demo exam page that shows each multiple-choice question as an encrypted one-frame video played through the browser DRM system, like a streaming service. You enter a name, answer five sample questions with A to D buttons and see a score, with a timing log. Resembles an online proctored test or anti-cheat quiz app.">
+<meta name="claude:search" content="A demo exam page that shows each multiple-choice question as an encrypted one-frame video played through the browser DRM system, like a streaming service. You enter a name, answer five sample questions with A to D buttons and see a score, with a moving watermark and timing log. Resembles an online proctored test or anti-cheat quiz app.">
 <meta name="theme-color" content="#ff4a1c">
 
 <link rel="icon" href="icon.svg" type="image/svg+xml">
@@ -39,6 +39,7 @@
     <div class="bar"><span id="qn"></span><span>Protected by <b id="drmName"></b></span></div>
     <div class="stage" id="stage">
       <video id="qv" muted playsinline disablepictureinpicture disableremoteplayback controlslist="nodownload noplaybackrate noremoteplayback nofullscreen" aria-label="Question, shown as protected video"></video>
+      <canvas id="wm" aria-hidden="true"></canvas>
       <button id="cover" class="cover">Paused while the exam was out of focus. Tap to continue.</button>
     </div>
     <div class="opts" id="opts" role="group" aria-label="Choose an answer"></div>

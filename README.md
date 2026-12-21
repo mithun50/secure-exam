@@ -72,6 +72,8 @@ exam. Set `AXINOM_REQUIRE_HW=false` to let them in without screenshot protection
 
 ## Extra layers (on every device)
 
+- A moving watermark with the candidate's name, session and time sits **over** the video as
+  HTML, so it still shows on top of the black box in any capture.
 - The exam covers itself when the tab or app loses focus, and blocks copy, right-click and print.
 - The correct answers never leave the server; scoring happens in `/api/exam/finish`.
 
@@ -79,7 +81,7 @@ exam. Set `AXINOM_REQUIRE_HW=false` to let them in without screenshot protection
 
 - The question text and keys reach the browser (needed to draw and encrypt on the device),
   so someone with developer tools on a laptop can read them. Phone protection is unaffected.
-- A second phone's camera can still photograph the screen.
+- A second phone's camera can still photograph the screen. The watermark helps trace leaks.
 - Sessions are kept in memory: move them to your database or Redis before going live.
 
 ## Files
@@ -89,7 +91,7 @@ exam. Set `AXINOM_REQUIRE_HW=false` to let them in without screenshot protection
 | `public/secure-video.js` | WebCodecs H.264 encode, CENC/CBCS encryption, fMP4 boxes |
 | `public/eme.js` | Picks Widevine, PlayReady or ClearKey; one key session per exam; plays segments |
 | `public/render.js` | Draws a question onto a canvas |
-| `public/app.js` | Exam flow, preloading, timings, focus guard |
+| `public/app.js` | Exam flow, preloading, timings, watermark, focus guard |
 | `server.js` | Exam API, ClearKey licence (test mode), scoring |
 | `drm/axinom.js` | Signs the hardware-only licence token for Axinom |
 | `data/exam.json` | Sample questions with answers (server side only) |

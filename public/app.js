@@ -126,6 +126,24 @@ function startTimer() {
   tick(); timerId = setInterval(tick, 1000);
 }
 
+// ---------- watermark (HTML overlay: shows on top of the black box in a capture) ----------
+const wm = $('wm'), wctx = wm.getContext('2d');
+function drawWatermark(t) {
+  if (exam && $('exam').hidden === false) {
+    const r = wm.getBoundingClientRect(), d = devicePixelRatio || 1;
+    if (wm.width !== Math.round(r.width * d)) { wm.width = Math.round(r.width * d); wm.height = Math.round(r.height * d) }
+    wctx.clearRect(0, 0, wm.width, wm.height);
+    wctx.save(); wctx.globalAlpha = .16; wctx.fillStyle = '#7a7a7a'; wctx.font = `600 ${12 * d}px system-ui,sans-serif`;
+    const txt = `${exam.candidate} · ${exam.sessionId.slice(0, 8)} · ${new Date().toLocaleTimeString()}`;
+    const step = 260 * d, off = (t / 80) % step;
+    wctx.translate(wm.width / 2, wm.height / 2); wctx.rotate(-0.3);
+    for (let y = -wm.height; y < wm.height; y += 44 * d) for (let x = -wm.width - step; x < wm.width; x += step) wctx.fillText(txt, x + off + ((y / (44 * d)) % 2 ? step / 2 : 0), y);
+    wctx.restore();
+  }
+  requestAnimationFrame(drawWatermark);
+}
+requestAnimationFrame(drawWatermark);
+
 // ---------- hide when the exam loses focus (helps where hardware DRM is missing) ----------
 function setHidden(v) {
   if (!exam || $('exam').hidden) return;
