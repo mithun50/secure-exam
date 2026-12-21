@@ -1,2 +1,5 @@
 test/out-*/
+test/.candidates.test.json
+data/results.jsonl
+data/candidates.json
 node_modules/

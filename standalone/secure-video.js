@@ -19,20 +19,25 @@ const TIMESCALE = 1000;
 const SAMPLE_MS = 6 * 3600 * 1000; // one frame shown for up to 6 hours
 
 // ---------- 1. Encode ----------
-const AVC_CODECS = ['avc1.640028', 'avc1.4d0028', 'avc1.42e028', 'avc1.42e01f'];
-let encoderCfg = null;
+// High/Main/Baseline at level 4.0 first (frames up to 960x2176), then 5.1 for taller frames.
+const AVC_CODECS = ['avc1.640028', 'avc1.4d0028', 'avc1.42e028', 'avc1.640033', 'avc1.42e033'];
+const ENCODE_TIMEOUT_MS = 10_000;
+const cfgCache = new Map();
 
+// Finds an H.264 config this device can encode at exactly this frame size.
 export async function probeEncoder(width, height) {
-  if (!('VideoEncoder' in self)) throw new Error('This browser has no WebCodecs video encoder.');
+  if (!('VideoEncoder' in self)) throw new Error('This browser has no WebCodecs video encoder. Use an up-to-date Chrome or Edge.');
+  const id = `${width}x${height}`;
+  if (cfgCache.has(id)) return cfgCache.get(id);
   for (const codec of AVC_CODECS) {
     const c = { codec, width, height, bitrate: 8e6, framerate: 1, avc: { format: 'avc' }, latencyMode: 'quality' };
-    try { if ((await VideoEncoder.isConfigSupported(c)).supported) return (encoderCfg = c) } catch { }
+    try { if ((await VideoEncoder.isConfigSupported(c)).supported) { cfgCache.set(id, c); return c } } catch { }
   }
-  throw new Error('This browser cannot encode H.264 video.');
+  throw new Error(`This device cannot encode H.264 video at ${width}x${height}.`);
 }
 
 export async function encodeCanvas(canvas) {
-  const cfg = { ...(encoderCfg || await probeEncoder(canvas.width, canvas.height)), width: canvas.width, height: canvas.height };
+  const cfg = await probeEncoder(canvas.width, canvas.height);
   let data, desc, err;
   const enc = new VideoEncoder({
     output: (chunk, meta) => {
@@ -42,11 +47,13 @@ export async function encodeCanvas(canvas) {
     },
     error: e => { err = e }
   });
-  enc.configure(cfg);
-  const frame = new VideoFrame(canvas, { timestamp: 0, duration: 1e6 });
-  enc.encode(frame, { keyFrame: true });
-  frame.close();
-  await enc.flush(); enc.close();
+  try {
+    enc.configure(cfg);
+    const frame = new VideoFrame(canvas, { timestamp: 0, duration: 1e6 });
+    enc.encode(frame, { keyFrame: true });
+    frame.close();
+    await Promise.race([enc.flush(), new Promise((_, rej) => setTimeout(() => rej(new Error('The video encoder did not respond.')), ENCODE_TIMEOUT_MS))]);
+  } finally { if (enc.state !== 'closed') enc.close() }
   if (err) throw err;
   if (!data || !desc) throw new Error('The encoder returned no frame.');
   const hex = b => b.toString(16).padStart(2, '0');
@@ -59,20 +66,37 @@ export async function encodeCanvas(canvas) {
 // The protected part is a whole number of 16-byte blocks.
 const CLEAR_SLICE_PREFIX = 32;
 
-function subsamples(data, nalLen) {
-  const subs = [], ranges = [];
+// The senc/saiz entry for one sample is at most 255 bytes, which allows 40 subsamples
+// with an 8-byte IV (cenc) or 42 without (cbcs).
+const MAX_SUBS = { cenc: 40, cbcs: 42 };
+
+function subsamples(data, nalLen, scheme) {
+  const nals = [];
   for (let p = 0; p < data.length;) {
     let n = 0; for (let i = 0; i < nalLen; i++) n = n * 256 + data[p + i];
     const end = p + nalLen + n, type = data[p + nalLen] & 0x1f;
     let prot = 0;
     if (type >= 1 && type <= 5 && n > 1 + CLEAR_SLICE_PREFIX + 16) { const body = n - 1 - CLEAR_SLICE_PREFIX; prot = body - body % 16 }
-    let clear = end - p - prot;
-    while (clear > 0xffff) { subs.push([0xffff, 0]); clear -= 0xffff } // u16 limit
-    subs.push([clear, prot]);
-    if (prot) ranges.push([end - prot, end]);
+    nals.push({ start: p, end, prot });
     p = end;
   }
-  return { subs, ranges };
+  // Clear-only NAL units are folded into the clear bytes of the next protected one.
+  // If an encoder makes more slices than an entry can describe, the remaining slices
+  // stay clear: the sample is still signalled as encrypted, so it still goes to the
+  // secure decoder, but less of it is encrypted.
+  const subs = [], ranges = []; let clear = 0, downgraded = false;
+  const push = (c, p) => { while (c > 0xffff) { subs.push([0xffff, 0]); c -= 0xffff } subs.push([c, p]) };
+  for (const { start, end, prot } of nals) {
+    // entries this slice needs, keeping one free for clear bytes after the last slice
+    const need = 1 + Math.floor((clear + end - start - prot) / 0xffff);
+    if (prot && subs.length + need <= MAX_SUBS[scheme] - 1) {
+      clear += end - start - prot;
+      push(clear, prot); ranges.push([end - prot, end]); clear = 0;
+    } else { if (prot) downgraded = true; clear += end - start }
+  }
+  if (clear) push(clear, 0);
+  if (subs.length > MAX_SUBS[scheme]) throw new Error('Video frame has too many parts to encrypt.');
+  return { subs, ranges, downgraded };
 }
 
 const keyCache = new Map();
@@ -84,7 +108,7 @@ async function aesKey(raw, name) {
 
 export async function encryptSample(data, { key, scheme, iv, nalLen }) {
   const out = data.slice();
-  const { subs, ranges } = subsamples(data, nalLen);
+  const { subs, ranges, downgraded } = subsamples(data, nalLen, scheme);
   if (scheme === 'cenc') {
     // AES-CTR over all protected bytes of the sample, as one continuous stream.
     const plain = cat(...ranges.map(([a, b]) => data.subarray(a, b)));
@@ -101,7 +125,7 @@ export async function encryptSample(data, { key, scheme, iv, nalLen }) {
       idx.forEach((s, i) => out.set(ct.subarray(i * 16, i * 16 + 16), s));
     }
   }
-  return { data: out, subs };
+  return { data: out, subs, downgraded };
 }
 
 // ---------- 3. Package (fragmented MP4) ----------
@@ -145,9 +169,10 @@ export async function buildProtectedVideo(canvas, { kid, key, scheme, pssh }) {
   const t1 = performance.now();
   const iv = crypto.getRandomValues(new Uint8Array(scheme === 'cenc' ? 8 : 16));
   const nalLen = (enc.avcC[4] & 3) + 1;
-  const { data, subs } = await encryptSample(enc.data, { key, scheme, iv, nalLen });
+  const { data, subs, downgraded } = await encryptSample(enc.data, { key, scheme, iv, nalLen });
   const init = initSegment({ ...enc, kid, scheme, iv, pssh });
   const media = mediaSegment({ data, subs, scheme, iv });
   const t2 = performance.now();
-  return { init, media, codec: enc.codec, width: enc.width, height: enc.height, ms: { encode: t1 - t0, encrypt: t2 - t1 } };
+  if (downgraded) console.warn('Encoder produced many slices; some were left unencrypted (still routed to the secure decoder).');
+  return { init, media, codec: enc.codec, width: enc.width, height: enc.height, downgraded, ms: { encode: t1 - t0, encrypt: t2 - t1 } };
 }

@@ -13,19 +13,22 @@
 <header><div class="wrap">
   <b class="brand">Secure exam</b>
   <span id="who"></span>
-  <span id="timer"></span>
+  <span id="timer" role="timer" aria-live="off"></span>
 </div></header>
 
-<div id="devBanner" class="banner" hidden>Test mode (ClearKey): questions are encrypted, but screenshots are <b>not</b> blocked. Connect a DRM provider to enable hardware protection.</div>
+<div id="devBanner" class="banner" hidden></div>
 
 <main class="wrap">
   <section id="intro">
     <h1>Ready to start?</h1>
     <p>Questions are shown as protected video. Screenshots, screen recordings and Circle to Search show a black box on supported phones and PCs.</p>
     <form id="startForm">
-      <label for="name">Your name</label>
+      <label for="name" id="nameLabel">Your name</label>
       <input id="name" name="name" autocomplete="name" required>
+      <label for="code" id="codeLabel" hidden>Access code</label>
+      <input id="code" name="code" autocomplete="off" autocapitalize="characters" spellcheck="false" hidden>
       <button id="startBtn" class="pri" type="submit">Start exam</button>
+      <p id="startErr" class="err" role="alert"></p>
     </form>
   </section>
 
@@ -36,23 +39,36 @@
 
   <section id="exam" hidden>
     <div class="bar"><span id="qn"></span><span>Protected by <b id="drmName"></b></span></div>
-    <div class="stage" id="stage">
+    <div class="stage" id="stage" aria-busy="false">
       <video id="qv" muted playsinline disablepictureinpicture disableremoteplayback controlslist="nodownload noplaybackrate noremoteplayback nofullscreen" aria-label="Question, shown as protected video"></video>
       <button id="cover" class="cover">Paused while the exam was out of focus. Tap to continue.</button>
+      <div id="stageErr" class="stage-err" role="alert" hidden><p id="stageErrMsg"></p><button id="stageRetry" class="pri">Try again</button></div>
     </div>
     <div class="opts" id="opts" role="group" aria-label="Choose an answer"></div>
+    <p id="saveMsg" class="save" role="status" aria-live="polite"></p>
     <div class="nav"><button id="prev">Previous</button><button id="next" class="pri">Next question</button></div>
   </section>
+
+  <div id="confirm" class="modal" role="dialog" aria-modal="true" aria-labelledby="confirmTitle" hidden>
+    <div class="box">
+      <h2 id="confirmTitle">Submit your exam?</h2>
+      <p id="confirmMsg"></p>
+      <p id="confirmErr" class="err" role="alert"></p>
+      <div class="nav"><button id="confirmNo">Keep working</button><button id="confirmYes" class="pri">Submit</button></div>
+    </div>
+  </div>
 
   <section id="error" hidden>
     <h1>Can't show the exam here</h1>
     <p id="errMsg"></p>
     <p id="errDetail" class="mute"></p>
+    <button id="errRetry" class="pri">Try again</button>
   </section>
 
   <section id="done" hidden>
     <h1>Exam submitted</h1>
     <p class="big" id="score"></p>
+    <p class="mute" id="doneNote"></p>
   </section>
 
   <div class="timing">

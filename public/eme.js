@@ -1,7 +1,7 @@
 // eme.js
 // Picks the strongest DRM the device offers, opens ONE key session for the whole
-// exam (all question keys in one licence) and plays protected segments.
-import { box, fbox, cat } from './secure-video.js';
+// exam and plays protected segments.
+import { fbox, cat } from './secure-video.js';
 
 const KEY_SYSTEMS = {
   widevine: 'com.widevine.alpha',
@@ -13,9 +13,15 @@ const SYSTEM_IDS = {
   playready: '9a04f07998404286ab92e65be0885f95',
   clearkey: '1077efecc0b24d02ace33c1e52e2fb4b'
 };
+const LICENCE_TIMEOUT_MS = 15_000, READY_TIMEOUT_MS = 25_000;
 export const hex2b = h => new Uint8Array(h.match(/../g).map(x => parseInt(x, 16)));
+const b2hex = b => [...b].map(x => x.toString(16).padStart(2, '0')).join('');
 const b64url = b => btoa(String.fromCharCode(...b)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 const b64 = b => btoa(String.fromCharCode(...b));
+const guidSwap = k => new Uint8Array([k[3], k[2], k[1], k[0], k[5], k[4], k[7], k[6], ...k.slice(8)]);
+const bytesOf = x => x instanceof ArrayBuffer ? new Uint8Array(x) : new Uint8Array(x.buffer, x.byteOffset, x.byteLength);
+const timeout = (ms, msg) => new Promise((_, rej) => setTimeout(() => rej(new Error(msg)), ms));
+const abortAfter = ms => (typeof AbortSignal !== 'undefined' && AbortSignal.timeout) ? AbortSignal.timeout(ms) : undefined;
 
 // ---- init data (PSSH) for each system ----
 function widevineData(kids, scheme) {
@@ -27,9 +33,8 @@ function widevineData(kids, scheme) {
 }
 function playreadyData(kids, scheme) {
   // PlayReady KIDs are GUIDs: first three fields little-endian.
-  const guid = k => b64(new Uint8Array([k[3], k[2], k[1], k[0], k[5], k[4], k[7], k[6], ...k.slice(8)]));
   const alg = scheme === 'cenc' ? 'AESCTR' : 'AESCBC';
-  const xml = `<WRMHEADER xmlns="http://schemas.microsoft.com/DRM/2007/03/PlayReadyHeader" version="4.3.0.0"><DATA><PROTECTINFO><KIDS>${kids.map(k => `<KID ALGID="${alg}" VALUE="${guid(k)}"></KID>`).join('')}</KIDS></PROTECTINFO></DATA></WRMHEADER>`;
+  const xml = `<WRMHEADER xmlns="http://schemas.microsoft.com/DRM/2007/03/PlayReadyHeader" version="4.3.0.0"><DATA><PROTECTINFO><KIDS>${kids.map(k => `<KID ALGID="${alg}" VALUE="${b64(guidSwap(k))}"></KID>`).join('')}</KIDS></PROTECTINFO></DATA></WRMHEADER>`;
   const rec = new Uint8Array(xml.length * 2); for (let i = 0; i < xml.length; i++) { rec[i * 2] = xml.charCodeAt(i); rec[i * 2 + 1] = 0 }
   const le16 = v => new Uint8Array([v & 255, v >> 8]), le32 = v => new Uint8Array([v & 255, (v >> 8) & 255, (v >> 16) & 255, v >>> 24]);
   return cat(le32(rec.length + 10), le16(1), le16(1), le16(rec.length), rec);
@@ -47,6 +52,19 @@ function pssh(system, kids, scheme) {
 // PSSH boxes for the init segment (all hardware systems the exam allows).
 export const psshBoxes = (drm, kidsHex) =>
   drm.order.filter(n => n !== 'clearkey').map(n => pssh(n, kidsHex.map(hex2b), drm.scheme));
+
+// PlayReady on Windows wraps its SOAP challenge in UTF-16 XML with the HTTP headers to send.
+function unwrapPlayReady(message) {
+  const text = new TextDecoder('utf-16le').decode(message);
+  if (!text.includes('PlayReadyKeyMessage')) return { body: message, headers: { 'Content-Type': 'text/xml; charset=utf-8' } };
+  const doc = new DOMParser().parseFromString(text, 'application/xml');
+  const challenge = doc.getElementsByTagName('Challenge')[0];
+  const body = Uint8Array.from(atob(challenge.textContent.trim()), c => c.charCodeAt(0));
+  const headers = {};
+  for (const h of doc.getElementsByTagName('HttpHeader'))
+    headers[h.getElementsByTagName('name')[0].textContent.trim()] = h.getElementsByTagName('value')[0].textContent.trim();
+  return { body, headers };
+}
 
 // ---- choose a key system ----
 export async function chooseKeySystem(drm, codec) {
@@ -67,68 +85,128 @@ export async function chooseKeySystem(drm, codec) {
 
 // ---- one key session per exam ----
 export class SecurePlayer {
-  constructor(video) { this.video = video }
+  // onProblem(message) is called if playback or a key fails after the exam has started.
+  constructor(video, { authHeader = () => ({}), onProblem = () => { } } = {}) {
+    this.video = video; this.authHeader = authHeader; this.onProblem = onProblem;
+    video.addEventListener('error', () => this.opened && this.onProblem(`Video error ${video.error?.code || ''} ${video.error?.message || ''}`.trim()));
+  }
+
+  async licenceHeaders(cfg) {
+    const h = {};
+    if (cfg.auth) Object.assign(h, this.authHeader());
+    if (cfg.tokenUrl) {
+      const r = await fetch(cfg.tokenUrl, { method: 'POST', headers: { 'Content-Type': 'application/json', ...this.authHeader() }, body: '{}', signal: abortAfter(LICENCE_TIMEOUT_MS) });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(j.error || `Could not get a licence token (${r.status}).`);
+      Object.assign(h, j.headers);
+    }
+    return h;
+  }
 
   async open(drm, kidsHex, codec) {
     if (!window.isSecureContext) throw new Error('DRM needs HTTPS (or localhost).');
     if (!navigator.requestMediaKeySystemAccess) throw new Error('This browser has no Encrypted Media Extensions.');
     const t0 = performance.now();
     const { name, cfg, access } = await chooseKeySystem(drm, codec);
-    this.system = name; this.scheme = drm.scheme;
+    this.system = name;
     const kids = kidsHex.map(hex2b);
     const mk = await access.createMediaKeys();
-    if (cfg.serverCertificate) await mk.setServerCertificate(Uint8Array.from(atob(cfg.serverCertificate), c => c.charCodeAt(0)));
+    if (cfg.serverCertificate) {
+      try { await mk.setServerCertificate(Uint8Array.from(atob(cfg.serverCertificate), c => c.charCodeAt(0))) }
+      catch (e) { console.warn('Service certificate rejected; the CDM will request one.', e) }
+    }
     await this.video.setMediaKeys(mk);
     const session = this.session = mk.createSession('temporary');
+
+    // A reported KID counts if it matches as-is or GUID-swapped (PlayReady on some platforms).
     const want = new Set(kidsHex.map(h => h.toLowerCase()));
-    const ready = new Promise((resolve, reject) => {
-      session.addEventListener('message', async e => {
-        try {
-          const r = await fetch(cfg.url, { method: 'POST', headers: cfg.headers || {}, body: e.message });
-          if (!r.ok) throw new Error(`Licence server refused (${r.status}): ${(await r.text()).slice(0, 200)}`);
-          await session.update(await r.arrayBuffer());
-        } catch (err) { reject(err) }
+    const statusOf = () => {
+      const ok = new Set(); let bad = null;
+      session.keyStatuses.forEach((st, id) => {
+        const b = bytesOf(id); if (b.length !== 16) return; // skip dummy ids
+        const forms = [b2hex(b), b2hex(guidSwap(b))].filter(h => want.has(h));
+        if (!forms.length) return;
+        if (st === 'usable') ok.add(forms[0]);
+        else if (st !== 'status-pending' && st !== 'usable-in-future') bad = `${forms[0]}: ${st}`;
       });
-      session.addEventListener('keystatuseschange', () => {
-        const ok = new Set(); let bad = null;
-        session.keyStatuses.forEach((st, kid) => {
-          const h = [...new Uint8Array(kid.buffer || kid)].map(b => b.toString(16).padStart(2, '0')).join('');
-          if (st === 'usable') ok.add(h);
-          else if (st !== 'status-pending') bad = `${h}: ${st}`;
-        });
-        if (bad) reject(new Error(`Key not usable (${bad}). The device may lack the required hardware security.`));
-        else if ([...want].every(k => ok.has(k))) resolve();
-      });
+      return { ok, bad, missing: [...want].filter(k => !ok.has(k)) };
+    };
+
+    let settle;
+    const ready = new Promise((resolve, reject) => { settle = { resolve, reject } });
+    session.addEventListener('message', async e => {
+      try {
+        const type = e.messageType || 'license-request';
+        if (type !== 'license-request' && type !== 'license-renewal') throw new Error(`Unsupported DRM message "${type}".`);
+        let body = e.message, headers = {};
+        if (name === 'playready') ({ body, headers } = unwrapPlayReady(e.message));
+        Object.assign(headers, await this.licenceHeaders(cfg));
+        const r = await fetch(cfg.url, { method: 'POST', headers, body, signal: abortAfter(LICENCE_TIMEOUT_MS) });
+        if (!r.ok) throw new Error(`Licence server refused (${r.status}): ${(await r.text()).slice(0, 200)}`);
+        await session.update(await r.arrayBuffer());
+      } catch (err) {
+        const msg = err.name === 'TimeoutError' || err.name === 'AbortError' ? 'The licence server did not answer in time.' : err.message;
+        if (this.opened) this.onProblem(msg); else settle.reject(new Error(msg));
+      }
     });
+    session.addEventListener('keystatuseschange', () => {
+      const { bad, missing } = statusOf();
+      if (bad) {
+        const msg = `Key not usable (${bad}). The device may lack the required hardware security.`;
+        if (this.opened) this.onProblem(msg); else settle.reject(new Error(msg));
+      } else if (!missing.length) settle.resolve();
+    });
+
     const initData = name === 'clearkey'
       ? new TextEncoder().encode(JSON.stringify({ kids: kids.map(b64url) }))
       : pssh(name, kids, drm.scheme);
     await session.generateRequest(name === 'clearkey' ? 'keyids' : 'cenc', initData);
-    await ready;
+    await Promise.race([ready, timeout(READY_TIMEOUT_MS, 'Timed out waiting for the exam key.')]).catch(err => {
+      const { missing } = statusOf();
+      throw missing.length && /Timed out/.test(err.message) ? new Error(`${err.message} Missing: ${missing.join(', ')}.`) : err;
+    });
+    this.opened = true;
     return { system: name, ms: performance.now() - t0 };
   }
 
   // Swap in a question: new MediaSource on the same <video>, same MediaKeys.
+  // Resolves when a frame is available; rejects on a decode or key error.
   async show(seg) {
     const t0 = performance.now();
     const v = this.video, ms = new MediaSource();
     const url = URL.createObjectURL(ms);
     const opened = new Promise(r => ms.addEventListener('sourceopen', r, { once: true }));
-    if (this.url) URL.revokeObjectURL(this.url);
-    this.url = url; v.src = url;
+    const old = this.url; this.url = url; v.src = url;
+    if (old) URL.revokeObjectURL(old);
     await opened;
     const sb = ms.addSourceBuffer(`video/mp4; codecs="${seg.codec}"`);
-    const append = b => new Promise((res, rej) => { sb.addEventListener('updateend', res, { once: true }); sb.addEventListener('error', rej, { once: true }); sb.appendBuffer(b) });
+    const append = b => new Promise((res, rej) => {
+      sb.addEventListener('updateend', res, { once: true });
+      sb.addEventListener('error', () => rej(new Error('The browser rejected the protected video.')), { once: true });
+      sb.appendBuffer(b);
+    });
     await append(seg.init); await append(seg.media);
     ms.endOfStream();
-    const shown = new Promise(res => {
-      if ('requestVideoFrameCallback' in v) v.requestVideoFrameCallback(() => res());
-      else v.addEventListener('playing', () => res(), { once: true });
+
+    const cleanup = [];
+    const on = (ev, fn) => { v.addEventListener(ev, fn); cleanup.push(() => v.removeEventListener(ev, fn)) };
+    const result = new Promise((resolve, reject) => {
+      const ok = () => resolve();
+      if ('requestVideoFrameCallback' in v) v.requestVideoFrameCallback(ok);
+      for (const ev of ['loadeddata', 'playing', 'ended']) on(ev, ok);
+      if (v.readyState >= 2) ok();
+      on('error', () => reject(new Error(`The protected video could not be decoded (${v.error?.code || '?'}).`)));
+      on('waitingforkey', () => setTimeout(() => v.readyState < 2 && reject(new Error('The exam key is not available on this device.')), 1500));
+      setTimeout(() => v.error ? reject(new Error(`The protected video could not be decoded (${v.error.code}).`))
+        : v.videoWidth > 0 ? resolve() : reject(new Error('The question did not appear.')), 5000);
     });
-    await v.play().catch(() => { });
-    await Promise.race([shown, new Promise(r => setTimeout(r, 3000))]);
+    v.play().catch(() => { });
+    try { await result } finally { cleanup.forEach(f => f()) }
     return { ms: performance.now() - t0 };
   }
 
-  async close() { try { await this.session?.close() } catch { } }
+  async close() {
+    this.opened = false;
+    try { await Promise.race([this.session?.close(), new Promise(r => setTimeout(r, 2000))]) } catch { }
+  }
 }

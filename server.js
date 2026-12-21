@@ -2,14 +2,22 @@
 //
 //   DRM_MODE=clearkey  (default) local testing: encrypted, but no screenshot blocking
 //   DRM_MODE=axinom    hardware DRM via Axinom (see drm/axinom.js and README.md)
+//   DRM_MODE=widevine-test  Google's PUBLIC Widevine test servers: free, for trying the black
+//                      screenshot on an Android phone; never for real exams (drm/widevine-test.js)
 //   SCHEME=cenc|cbcs   encryption scheme (cenc: Widevine/PlayReady; cbcs: also FairPlay-ready)
-//   EXAM_MINUTES=30    time limit; licences are refused after it
+//   EXAM_MINUTES=30    time limit
+//   SHOW_SCORE=true    return the score when a candidate submits (off by default: a score
+//                      returned per attempt lets anyone work out the answers by trial)
+//   data/candidates.json  (or CANDIDATES_FILE) optional list of {"code","name"}: when present, an access code is
+//                      required to start and each code can start only one exam
 import http from 'node:http';
-import { readFile } from 'node:fs/promises';
-import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { readFile, appendFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { randomBytes, createHash, timingSafeEqual } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { axinomDrm } from './drm/axinom.js';
+import { axinomDrm, checkAxinomConfig } from './drm/axinom.js';
+import { getContentKey, forwardLicence, widevineTestDrm } from './drm/widevine-test.js';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC = path.join(ROOT, 'public');
@@ -17,75 +25,183 @@ const PORT = +process.env.PORT || 8080;
 const MODE = process.env.DRM_MODE || 'clearkey';
 const SCHEME = process.env.SCHEME || 'cenc';
 const EXAM_MS = (+process.env.EXAM_MINUTES || 30) * 60_000;
+const SHOW_SCORE = process.env.SHOW_SCORE === 'true';
+const RESULTS = process.env.RESULTS_FILE || path.join(ROOT, 'data/results.jsonl');
+const GRACE_MS = 30_000;          // answers sent with "finish" just after time-up still count
+const KEEP_MS = 10 * 60_000;      // forget sessions this long after they end
+const MAX_SESSIONS = +process.env.MAX_SESSIONS || 10_000;
+const STARTS_PER_MIN = +process.env.STARTS_PER_MIN || 20; // per IP
+const MAX_BODY = 100_000;
+
+if (!['clearkey', 'axinom', 'widevine-test'].includes(MODE)) throw new Error('DRM_MODE must be clearkey, axinom or widevine-test');
+if (!['cenc', 'cbcs'].includes(SCHEME)) throw new Error('SCHEME must be cenc or cbcs');
+if (MODE === 'axinom') checkAxinomConfig(); // fail at startup, not per candidate
+
 const EXAM = JSON.parse(await readFile(path.join(ROOT, 'data/exam.json'), 'utf8'));
+const CODES_FILE = process.env.CANDIDATES_FILE || path.join(ROOT, 'data/candidates.json');
+const CODES = existsSync(CODES_FILE) ? new Map(JSON.parse(await readFile(CODES_FILE, 'utf8')).map(c => [String(c.code), String(c.name)])) : null;
+const usedCodes = new Set();
 const sessions = new Map(); // in memory: use Redis or your database in production
 
 const hex = b => b.toString('hex');
 const b64url = b => b.toString('base64url');
+const sha = s => createHash('sha256').update(s).digest();
 const shuffle = a => { for (let i = a.length - 1; i > 0; i--) { const j = randomBytes(4).readUInt32BE() % (i + 1);[a[i], a[j]] = [a[j], a[i]] } return a };
+const isObj = v => v !== null && typeof v === 'object' && !Array.isArray(v);
+const active = s => !!s && !s.finished && Date.now() < s.expiresAt;
+
+// Token = "<session id>.<secret>": O(1) lookup, then one constant-time compare of hashes.
+function auth(req) {
+  const m = /^Bearer ([0-9a-f]{24})\.([\w-]{43})$/.exec(req.headers.authorization || '');
+  const s = m && sessions.get(m[1]);
+  return s && timingSafeEqual(sha(m[2]), s.secretHash) ? s : null;
+}
 
 function drmConfig(s) {
   if (MODE === 'clearkey') return {
     mode: 'clearkey', scheme: SCHEME, order: ['clearkey'],
-    systems: { clearkey: { url: '/api/license/clearkey', headers: { Authorization: 'Bearer ' + s.token } } }
+    systems: { clearkey: { url: '/api/license/clearkey', auth: true } }
   };
-  if (MODE === 'axinom') return axinomDrm(s, { scheme: SCHEME, expiresAt: s.expiresAt });
-  throw new Error('Unknown DRM_MODE ' + MODE);
+  if (MODE === 'widevine-test') return widevineTestDrm({ scheme: SCHEME, pssh: s.pssh });
+  return axinomDrm({ scheme: SCHEME });
 }
 
-function auth(req) {
-  const t = (req.headers.authorization || '').replace(/^Bearer /, '');
-  for (const s of sessions.values()) {
-    const a = Buffer.from(s.token), b = Buffer.from(t);
-    if (a.length === b.length && timingSafeEqual(a, b)) return s;
-  }
-  return null;
+// What the browser gets: question text + the exam key (needed to draw and encrypt on the
+// device). Correct answers never leave the server.
+const payload = (s, token) => ({
+  sessionId: s.id, ...(token ? { token } : {}), candidate: s.candidate,
+  remainingMs: Math.max(0, s.expiresAt - Date.now()),
+  kid: hex(s.kid), key: hex(s.key),
+  questions: s.questions.map(q => ({ id: q.id, text: q.text, options: q.options })),
+  answers: Object.fromEntries(Object.entries(s.answers).map(([k, v]) => [k, v.choice])),
+  drm: drmConfig(s)
+});
+
+const startLog = new Map(); // ip -> recent start times
+function rateLimited(ip) {
+  const now = Date.now(), t = (startLog.get(ip) || []).filter(x => now - x < 60_000);
+  t.push(now); startLog.set(ip, t);
+  return t.length > STARTS_PER_MIN;
 }
-const active = s => s && !s.finished && Date.now() < s.expiresAt;
+
+function finish(s, extra) {
+  if (!s.finished) {
+    s.finished = true; s.finishedAt = Date.now();
+    const score = s.questions.filter(q => s.answers[q.id]?.choice === q.answer).length;
+    s.result = { score, total: s.questions.length, answered: Object.keys(s.answers).length };
+    const line = { at: new Date().toISOString(), session: s.id, candidate: s.candidate, code: s.code || null, ...s.result, timedOut: Date.now() >= s.expiresAt, ...extra };
+    appendFile(RESULTS, JSON.stringify(line) + '\n').catch(e => console.error('Could not save result', e));
+  }
+  return { submitted: true, answered: s.result.answered, total: s.result.total, ...(SHOW_SCORE ? { score: s.result.score } : {}) };
+}
+
+function saveAnswer(s, qid, choice, seq) {
+  const q = s.questions.find(x => x.id === qid);
+  if (!q || !Number.isInteger(choice) || choice < 0 || choice >= q.options.length) return false;
+  const prev = s.answers[qid];
+  if (!prev || !Number.isInteger(seq) || !Number.isInteger(prev.seq) || seq >= prev.seq) s.answers[qid] = { choice, seq };
+  return true;
+}
 
 const routes = {
-  'POST /api/exam/start'(body) {
-    const name = String(body.name || '').trim().slice(0, 80);
-    if (!name) return [400, { error: 'Name is required.' }];
-    const s = {
-      id: hex(randomBytes(12)), token: b64url(randomBytes(32)), candidate: name,
-      startedAt: Date.now(), expiresAt: Date.now() + EXAM_MS, answers: {}, finished: false,
-      // a fresh random key per question, per candidate
-      questions: shuffle(EXAM.questions.map(q => ({ ...q, kid: randomBytes(16), key: randomBytes(16) })))
-    };
-    sessions.set(s.id, s);
-    return [200, {
-      sessionId: s.id, token: s.token, candidate: s.candidate, expiresAt: s.expiresAt,
-      // the browser needs text + key to draw and encrypt; the correct answer never leaves the server
-      questions: s.questions.map(q => ({ id: q.id, text: q.text, options: q.options, kid: hex(q.kid), key: hex(q.key) })),
-      drm: drmConfig(s)
-    }];
+  'GET /api/config'() {
+    return [200, { codeRequired: !!CODES, mode: MODE }];
   },
 
-  // ClearKey licence (test mode). Same gate a real provider token gets: session active + only its own keys.
+  async 'POST /api/exam/start'(body, _s, req) {
+    if (rateLimited(req.socket.remoteAddress)) return [429, { error: 'Too many attempts. Wait a minute and try again.' }];
+    if (sessions.size >= MAX_SESSIONS) return [503, { error: 'The exam server is full. Try again shortly.' }];
+    let name, code = null;
+    if (CODES) {
+      code = typeof body.code === 'string' ? body.code.trim() : '';
+      if (!CODES.has(code)) return [403, { error: 'That access code is not valid.' }];
+      if (usedCodes.has(code)) return [409, { error: 'That access code has already been used. If your exam was interrupted, reopen it on the same device.' }];
+      name = CODES.get(code);
+    } else {
+      name = typeof body.name === 'string' ? body.name.trim().slice(0, 80) : '';
+      if (!name) return [400, { error: 'Name is required.' }];
+    }
+    const id = hex(randomBytes(12)), secret = b64url(randomBytes(32));
+    // one key per candidate's exam; each question gets its own random IV
+    let keys = { kid: randomBytes(16), key: randomBytes(16), pssh: null };
+    if (MODE === 'widevine-test') {
+      try { keys = await getContentKey(randomBytes(16), SCHEME) }
+      catch (e) { console.error(e); return [502, { error: 'The Widevine test key server is not answering. Try again shortly.' }] }
+    }
+    const s = {
+      id, secretHash: sha(secret), candidate: name, code,
+      startedAt: Date.now(), expiresAt: Date.now() + EXAM_MS, answers: {}, finished: false,
+      ...keys,
+      questions: shuffle(EXAM.questions.map(q => ({ ...q })))
+    };
+    const out = payload(s, `${id}.${secret}`); // built first, so a DRM config error leaks no session
+    sessions.set(id, s);
+    if (code) usedCodes.add(code);
+    return [200, out];
+  },
+
+  // Reopen after a reload or crash, with the same token.
+  'POST /api/exam/resume'(body, s) {
+    if (!s) return [401, { error: 'Session not found or expired.' }];
+    if (s.finished) return [409, { error: 'This exam has already been submitted.' }];
+    if (!active(s)) return [409, { error: 'Time is up for this exam.' }];
+    return [200, payload(s)];
+  },
+
+  // ClearKey licence (test mode): session active + only its own key.
   'POST /api/license/clearkey'(body, s) {
     if (MODE !== 'clearkey') return [404, { error: 'Not in ClearKey mode.' }];
     if (!active(s)) return [403, { error: 'Exam not active.' }];
-    const want = new Set((body.kids || []).map(k => Buffer.from(k, 'base64url').toString('hex')));
-    const keys = s.questions.filter(q => want.has(hex(q.kid))).map(q => ({ kty: 'oct', kid: b64url(q.kid), k: b64url(q.key) }));
+    if (!Array.isArray(body.kids) || !body.kids.every(k => typeof k === 'string')) return [400, { error: 'Bad licence request.' }];
+    const want = new Set(body.kids.map(k => Buffer.from(k, 'base64url').toString('hex')));
+    const keys = want.has(hex(s.kid)) ? [{ kty: 'oct', kid: b64url(s.kid), k: b64url(s.key) }] : [];
     return [200, { keys, type: 'temporary' }];
+  },
+
+  // Hardware DRM: a short-lived licence token, minted per licence request, so a finished or
+  // expired exam gets no new licences.
+  'POST /api/license/token'(body, s) {
+    if (MODE !== 'axinom') return [404, { error: 'Not in provider mode.' }];
+    if (!active(s)) return [403, { error: 'Exam not active.' }];
+    return [200, { headers: axinomDrm({ scheme: SCHEME }).tokenHeaders(s) }];
+  },
+
+  // Widevine test mode: forward the device's licence request to Google's test proxy,
+  // but only while this exam is active.
+  async 'POST /api/license/widevine'(body, s) {
+    if (MODE !== 'widevine-test') return [404, { error: 'Not in Widevine test mode.' }];
+    if (!active(s)) return [403, { error: 'Exam not active.' }];
+    if (!Buffer.isBuffer(body) || !body.length) return [400, { error: 'Bad licence request.' }];
+    try {
+      const r = await forwardLicence(body);
+      return r.status === 200 ? [200, r.body] : [502, { error: `Widevine test licence server answered ${r.status}: ${r.body.toString('utf8').slice(0, 200)}` }];
+    } catch (e) { console.error(e); return [502, { error: 'The Widevine test licence server is not answering.' }] }
   },
 
   'POST /api/answer'(body, s) {
     if (!active(s)) return [403, { error: 'Exam not active.' }];
-    const q = s.questions.find(x => x.id === body.questionId);
-    if (!q || !Number.isInteger(body.choice) || body.choice < 0 || body.choice >= q.options.length) return [400, { error: 'Bad answer.' }];
-    s.answers[q.id] = body.choice;
+    if (!saveAnswer(s, body.questionId, body.choice, body.seq)) return [400, { error: 'Bad answer.' }];
     return [200, { ok: true }];
   },
 
+  // The client sends every answer it holds, so nothing in flight is lost.
   'POST /api/exam/finish'(body, s) {
-    if (!s) return [401, { error: 'Not signed in.' }];
-    s.finished = true;
-    const score = s.questions.filter(q => s.answers[q.id] === q.answer).length;
-    return [200, { score, total: s.questions.length }];
+    if (!s) return [401, { error: 'Session not found or expired.' }];
+    if (!s.finished && Date.now() < s.expiresAt + GRACE_MS && isObj(body.answers))
+      for (const [qid, v] of Object.entries(body.answers)) if (isObj(v)) saveAnswer(s, qid, v.choice, v.seq);
+    return [200, finish(s, { auto: body.auto === true })];
   }
 };
+
+// Forget finished or expired sessions (their results are already in data/results.jsonl).
+setInterval(() => {
+  const now = Date.now();
+  for (const [id, s] of sessions) {
+    if (!s.finished && now >= s.expiresAt + GRACE_MS) finish(s, { auto: true, closedBy: 'server' });
+    if (now > Math.max(s.expiresAt, s.finishedAt || 0) + KEEP_MS) sessions.delete(id);
+  }
+  for (const [ip, t] of startLog) if (!t.some(x => now - x < 60_000)) startLog.delete(ip);
+}, 30_000).unref();
 
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.webmanifest': 'application/manifest+json', '.json': 'application/json' };
 const SECURITY = {
@@ -93,25 +209,37 @@ const SECURITY = {
   'X-Content-Type-Options': 'nosniff',
   'Referrer-Policy': 'no-referrer'
 };
+const send = (res, code, out) => Buffer.isBuffer(out)
+  ? res.writeHead(code, { ...SECURITY, 'Content-Type': 'application/octet-stream', 'Cache-Control': 'no-store' }).end(out)
+  : res.writeHead(code, { ...SECURITY, 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }).end(JSON.stringify(out));
+const RAW_BODY = new Set(['POST /api/license/widevine']); // licence requests are binary
 
 http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
   try {
     if (url.pathname.startsWith('/api/')) {
       const route = routes[`${req.method} ${url.pathname}`];
-      if (!route) { res.writeHead(404, SECURITY).end(); return }
-      let raw = ''; for await (const c of req) { raw += c; if (raw.length > 1e5) throw new Error('Body too large') }
-      let body = {}; try { body = raw ? JSON.parse(raw) : {} } catch { return void res.writeHead(400, SECURITY).end() }
-      const [code, out] = route(body, auth(req));
-      res.writeHead(code, { ...SECURITY, 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }).end(JSON.stringify(out));
-      return;
+      if (!route) return send(res, 404, { error: 'Not found.' });
+      const chunks = []; let size = 0;
+      for await (const c of req) { size += c.length; if (size > MAX_BODY) { res.setHeader('Connection', 'close'); return send(res, 413, { error: 'Request too large.' }) } chunks.push(c) }
+      const raw = Buffer.concat(chunks);
+      let body = {};
+      if (RAW_BODY.has(`${req.method} ${url.pathname}`)) body = raw;
+      else {
+        if (raw.length) { try { body = JSON.parse(raw.toString('utf8')) } catch { return send(res, 400, { error: 'Bad JSON.' }) } }
+        if (!isObj(body)) return send(res, 400, { error: 'Bad request.' });
+      }
+      const [code, out] = await route(body, auth(req), req);
+      return send(res, code, out);
     }
-    const file = path.join(PUBLIC, path.normalize(url.pathname === '/' ? '/index.html' : url.pathname));
-    if (!file.startsWith(PUBLIC)) { res.writeHead(403).end(); return }
+    const rel = path.normalize(decodeURIComponent(url.pathname === '/' ? '/index.html' : url.pathname));
+    const file = path.join(PUBLIC, rel);
+    if (!file.startsWith(PUBLIC + path.sep)) { res.writeHead(403, SECURITY).end(); return }
     const data = await readFile(file);
     res.writeHead(200, { ...SECURITY, 'Content-Type': TYPES[path.extname(file)] || 'application/octet-stream', 'Cache-Control': 'no-cache' }).end(data);
   } catch (e) {
-    if (e.code === 'ENOENT') res.writeHead(404, SECURITY).end();
-    else { console.error(e); res.writeHead(500, SECURITY).end() }
+    if (e.code === 'ENOENT' || e.code === 'EISDIR') res.writeHead(404, SECURITY).end();
+    else if (e instanceof URIError) res.writeHead(400, SECURITY).end();
+    else { console.error(e); if (!res.headersSent) res.writeHead(500, SECURITY).end() }
   }
-}).listen(PORT, () => console.log(`Secure exam on http://localhost:${PORT}  (DRM_MODE=${MODE}, SCHEME=${SCHEME})`));
+}).listen(PORT, () => console.log(`Secure exam on http://localhost:${PORT}  (DRM_MODE=${MODE}, SCHEME=${SCHEME}${CODES ? ', access codes on' : ''}${SHOW_SCORE ? ', scores shown' : ''})`));
